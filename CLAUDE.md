@@ -38,13 +38,13 @@ game is. This file covers how to work on it.
 | file | what it does |
 | --- | --- |
 | `src/movement.rs` | bims' steered walk: `Body`, `Steer`, `Solids`, `Aabb::push_out_round`. Pure arithmetic, stepped at 60 Hz. |
-| `src/map.rs` | the generator: tiles, rooms, props, lamps; `solids()` for movement, `occluders()` for the ray tracer |
+| `src/map.rs` | the generator: tiles, rooms, props, lamps; `solids()` for movement, `occluders()` for the ray tracer; `Zone` per room kind and `Map::zone(x, y)` (outside public, a doorway the stricter side) |
 | `src/paint.rs` | `Painter` (vertex-coloured triangles) and every prop's, the robber's and the guard's picture |
-| `src/render.rs` | `WorldMaterial`, the three grid textures, spawning a map, writing the robber, the flashlight and the lamps each frame |
-| `src/shaders/world.wgsl` | the per-pixel ray tracing (lamp and flashlight shadows), the procedural floors and walls |
-| `src/player.rs` | input → `Controls` (PreUpdate), the body's fixed step (FixedUpdate), the picture blended between steps, camera, zoom |
+| `src/render.rs` | `WorldMaterial`, the grid textures, spawning a map, writing the robber, the flashlight and the lamps each frame; `ShowZones` for the shader |
+| `src/shaders/world.wgsl` | the per-pixel ray tracing (lamp and flashlight shadows), the procedural floors and walls, the zones' hazard tape (`zone_tape`) and the Z tint |
+| `src/player.rs` | a robber is an entity (`spawn_robber`: `Player`, `Controls`, `Inventory`, `Gunplay`, `Spotted`, `Shown`, `Reach`, `Swing`, his picture's parts as descendants), `Me` the one this machine plays; `Terrain` (solids, cover, thickets) is shared; input → `Me`'s `Controls` (PreUpdate), every robber's fixed step (FixedUpdate), the pictures blended between steps, camera, zoom |
 | `src/doors.rs` | door leaves (`Map::doors`): pushed open within reach (and `Reach` for his arm), the glass entrance by sensor; write how shut each is into the doors texture |
-| `src/guard.rs` | the guard: T then a click gives him a path over `Map::free` tiles, his fixed step along it, his picture; seeing the robber (`detect`) he chases, losing him he runs to `last_seen`, marked by the robber's ghost; hearing a `Noise` or the robber's feet (`Sight::carry` reaching his tile) he goes to look, marked by a "?"; the "!"; E from behind knocks him out (`out`, `fall`: lying, blind and deaf, a "Zz") |
+| `src/guard.rs` | the guard: T then a click gives him a path over `Map::free` tiles, his fixed step along it, his picture; seeing a robber (`detect`, every robber; he keeps to his `target`, else the nearest) he chases, losing him he runs to `last_seen`, marked by the robber's ghost; hearing a `Noise` or the robber's feet (`Sight::carry` reaching his tile) he goes to look, marked by a "?"; the "!"; E from behind knocks him out (`out`, `fall`: lying, blind and deaf, a "Zz"); `Role::allowed(Zone)` (the robber is `ROBBER`, public): where he is allowed a guard ignores him unless he sees a `suspicious` act (a knockout, being armed), which makes him `wary`, after him anywhere until `last_seen` is gone |
 | `src/hearing.rs` | how far the robber's feet carry (`feet`), and the ring showing how far a smash reaches: `Sight::carry` per tile into the `heard` texture (tiles of reach left), which the shader draws a faint ring from where it runs out |
 | `src/sight.rs` | the shader's `seen` on the CPU over the same grids and the doors texture's bytes, for the guard |
 | `src/inventory.rs` | the gear: items (a stack of coins is one, `count`) on cells of one grid (`GRID`) or in the hands, `fits`/`put`/`stow`/`add`/`remove`, quick slots |
@@ -52,8 +52,9 @@ game is. This file covers how to work on it.
 | `src/smash.rs` | the crowbar's left click: the window in front breaks (`Map::smash`), and everything built from the map is rebuilt |
 | `src/throw.rs` | coins: the range ring and landing marker in hand, thrown with a left click (`landing` short of solids), flying, plinging (a `Noise`), lying on the floor till a guard pockets them (`Guard::pockets`) or the robber picks one up (E) |
 | `src/prompt.rs` | the "E ..." prompt: what E would do offers itself each frame (`Prompt`, cleared in `First`; the knockout first), shown where it says |
-| `src/guns.rs` | pistols: the robber's aimed by `player::gun_line` (bims' carry onto the pointer), fired and reloaded, the guard's drawn when the robber is armed and seen; hitscan `shoot` (`Sight::stops`), tracers, the reticle, health (`Gunplay`) |
+| `src/guns.rs` | pistols: the robber's aimed by `player::gun_line` (bims' carry onto the pointer), fired and reloaded, the guard's drawn when his target is `armed` and seen; hitscan `shoot` (`Sight::stops`), tracers, the reticle, health (`Gunplay`) |
 | `src/sound.rs` | the old game's door and footstep samples (`sounds/*.ogg`, embedded): `Noise` messages and walkers' loops, placed by distance and sight as `audio.js` did |
+| `src/zones.rs` | Z toggles `ShowZones`; off limits (`ROBBER.allowed`), a frame round the screen and a banner flashing in as he steps in, in the zone's colour (as world.wgsl's `ZONE_*`) |
 | `src/dev.rs` | the `BB_*` switches for headless runs |
 
 ## Things easy to get wrong
@@ -97,6 +98,18 @@ game is. This file covers how to work on it.
   and the guard's "!", which must read in the dark.
   Screens, LEDs and the like are ordinary paint, or they shine in a dark
   room. Glow can go past white for the bloom.
+- **The zone rides in the doors texture's alpha** (`Map::zone`, written
+  once per map), for the Z tint (`P.map.w`). doors.rs only rewrites `r`, and
+  sight.rs ignores `a`; keep it that way, or give zones their own texture.
+- **`sees` means noticed, not merely in view.** In a zone the robber may be
+  in, `detect` leaves `sees` false unless the guard is `wary`, so the "!",
+  his gun (guns.rs) and the thicket rule follow it.
+- **Several robbers, one `Me`.** Anything about a robber is a component on
+  his entity, never a resource. What reads keys, the mouse, the camera, the
+  HUD or the ear works on `Single<.., With<Me>>` (and so does nothing before
+  the map is built); what the world does (the step, guards, doors, hearing)
+  goes over every robber. Robbers are not hit by robbers' shots yet, and
+  only `Me`'s flashlight lights the world (`write_params`).
 - **Noises are messages** (`sound::Noise`): a sample to play, if there is
   one, and `loud`, how many tiles off a guard hears it. The sound plugin
   plays them, the guard listens to the same ones, and hearing.rs shows
@@ -138,7 +151,7 @@ game is. This file covers how to work on it.
   windows get smashed), so they keep their data in the main world
   (`RenderAssetUsages::default()`); the others are render-world only and
   have no data to write. A smash also rebuilds what came from the map: the
-  robber's `Solids`, the guard's `Walkable` and `Sight`, from `smash::Bank`,
+  `Terrain`'s solids, the guard's `Walkable` and `Sight`, from `smash::Bank`,
   the map kept as it now stands. A shut door is a thin slab
   across its doorway in `trace`, opaque (glass for the entrance) times how
   shut it is. Doors never block movement: they open before he gets there.

@@ -3,13 +3,18 @@
 //! him, he gives chase; losing him, he runs to where he last saw him, which
 //! a ghost of the robber marks. Hearing something, he goes to look, and a
 //! "?" marks the spot. Come at from behind, E knocks him out for a while.
+//! Where the robber may be (`Role::allowed`), he is let be, unless a guard
+//! sees him do something suspicious.
 
 use crate::dev;
+use crate::guns::{Gunplay, armed};
 use crate::hearing::feet;
-use crate::map::{Map, RoomKind, tile_centre, tile_of};
+use crate::inventory::Inventory;
+use crate::map::{Map, RoomKind, Zone, tile_centre, tile_of};
+use crate::movement::Aabb;
 use crate::movement::{BODY_MARGIN, Body, MARCH_SPEED, STEP, Solids, Steer, TILE, approach};
 use crate::paint;
-use crate::player::{Controls, Player, Reach, Shown};
+use crate::player::{Controls, Me, Player, Reach, Shown, Terrain};
 use crate::render::{WorldMaterial, WorldMaterials, WorldPart};
 use crate::sight::{DARK, Sight, VIEW, smoothstep};
 use crate::sound::{Clip, Noise};
@@ -43,12 +48,45 @@ const GRIP: f32 = 20.0;
 /// His left shoulder in his own frame (the right is mirrored).
 const SHOULDER: Vec2 = vec2(1.0, 14.5);
 
+// Employees and the chief are still to come.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub enum Role {
+    Public,
+    Employee,
+    Guard,
+    Chief,
+}
+
+impl Role {
+    pub fn allowed(self, zone: Zone) -> bool {
+        match self {
+            Role::Public => zone == Zone::Public,
+            Role::Employee => zone <= Zone::Staff,
+            Role::Guard | Role::Chief => true,
+        }
+    }
+}
+
+pub const ROBBER: Role = Role::Public;
+
+/// What gives a robber away wherever he is: knocking a guard out, or
+/// being armed (`guns::armed`).
+fn suspicious(p: &Player, armed: bool) -> bool {
+    armed || p.struck
+}
+
 #[derive(Component)]
 pub struct Guard {
     pub body: Body,
     /// Tile centres to walk through, the next last.
     path: Vec<Vec2>,
+    /// He sees `target`, the robber he is after.
     pub sees: bool,
+    pub target: Option<Entity>,
+    /// Robbers he saw do something suspicious: after them in any zone,
+    /// until he loses the one he is after (has no `last_seen` left).
+    wary: Vec<Entity>,
     /// Where the robber was and which way he was going when last known,
     /// until the guard gets there, and how long since he saw him.
     last_seen: Option<(Vec2, f32)>,
@@ -89,8 +127,18 @@ enum Limb {
 #[derive(Component)]
 struct Asleep(Entity);
 
+/// The "!" over a robber a guard sees.
 #[derive(Component)]
-struct Alarm;
+pub struct Alarm {
+    robber: Entity,
+    since: f32,
+}
+
+impl Alarm {
+    pub fn new(robber: Entity) -> Self {
+        Alarm { robber, since: 0.0 }
+    }
+}
 
 /// The robber where this guard last saw him, facing the way he went.
 #[derive(Component)]
@@ -111,8 +159,8 @@ pub struct Walkable {
 #[derive(Resource, Default)]
 pub struct Order(pub bool);
 
-/// A guard sees the robber.
-#[derive(Resource, Default)]
+/// On a robber: a guard sees him.
+#[derive(Component, Default)]
 pub struct Spotted(pub bool);
 
 /// A guard goes to see what he heard.
@@ -124,7 +172,6 @@ pub struct GuardPlugin;
 impl Plugin for GuardPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Order>()
-            .init_resource::<Spotted>()
             .init_resource::<Heard>()
             .add_systems(
                 PreUpdate,
@@ -132,12 +179,12 @@ impl Plugin for GuardPlugin {
                     .after(bevy::input::InputSystems)
                     .run_if(resource_exists::<Walkable>),
             )
-            .add_systems(FixedUpdate, walk.run_if(resource_exists::<Player>))
+            .add_systems(FixedUpdate, walk.run_if(resource_exists::<Terrain>))
             .add_systems(
                 Update,
                 (knock, show, detect, alarm, ghost, puzzled, asleep)
                     .chain()
-                    .run_if(resource_exists::<Player>.and_then(resource_exists::<Sight>)),
+                    .run_if(resource_exists::<Terrain>.and_then(resource_exists::<Sight>)),
             );
     }
 }
@@ -250,14 +297,6 @@ pub fn spawn_guard(
         Mesh2d(meshes.add(paint::question())),
         mat.clone(),
         Transform::from_xyz(0.0, 0.0, 29.0),
-        Visibility::Hidden,
-    ));
-    commands.spawn((
-        WorldPart,
-        Alarm,
-        Mesh2d(meshes.add(paint::alarm())),
-        mat,
-        Transform::from_xyz(0.0, 0.0, 30.0),
         Visibility::Hidden,
     ));
     commands.insert_resource(Walkable::new(map));
@@ -374,6 +413,8 @@ impl Guard {
             body: Body::new(at, -FRAC_PI_2),
             path: Vec::new(),
             sees: false,
+            target: None,
+            wary: Vec::new(),
             last_seen: None,
             unseen: 0.0,
             heard: None,
@@ -527,14 +568,14 @@ fn order(
     window: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform)>,
     walkable: Res<Walkable>,
-    inventory: Res<crate::inventory::Inventory>,
+    me: Single<&Inventory, With<Me>>,
     mut armed: ResMut<Order>,
     mut guards: Query<&mut Guard>,
 ) {
     if keys.just_pressed(KeyCode::KeyT) {
         armed.0 = !armed.0;
     }
-    if !armed.0 || inventory.open || !mouse.just_pressed(MouseButton::Left) {
+    if !armed.0 || me.open || !mouse.just_pressed(MouseButton::Left) {
         return;
     }
     // The click is the order's, not the crowbar's.
@@ -555,9 +596,9 @@ fn order(
     }
 }
 
-fn walk(player: Res<Player>, mut guards: Query<&mut Guard>) {
+fn walk(terrain: Res<Terrain>, mut guards: Query<&mut Guard>) {
     for mut g in &mut guards {
-        g.step(&player.solids);
+        g.step(&terrain.solids);
     }
 }
 
@@ -609,21 +650,41 @@ fn show(
     }
 }
 
+/// One robber as the guards find him this frame.
+struct Suspect {
+    robber: Entity,
+    pos: Vec2,
+    going: f32,
+    crouch: bool,
+    reach: f32,
+    den: Option<Aabb>,
+    allowed: bool,
+    act: bool,
+    feet: f32,
+}
+
 /// Sight goes both ways, so it is traced from the robber as the shader
 /// traces his: crouched, the cover that hides a guard from him hides him.
 /// His flashlight on, he is lit, as world.wgsl's `watched` finds it.
 #[allow(clippy::too_many_arguments)]
 pub fn detect(
-    player: Res<Player>,
-    controls: Res<Controls>,
+    terrain: Res<Terrain>,
     sight: Res<Sight>,
     walkable: Res<Walkable>,
+    bank: Res<crate::smash::Bank>,
+    mut robbers: Query<(
+        Entity,
+        &mut Player,
+        &Controls,
+        &Inventory,
+        &Gunplay,
+        &mut Spotted,
+    )>,
     mut guards: Query<&mut Guard>,
     world_materials: Res<WorldMaterials>,
     images: Res<Assets<Image>>,
     time: Res<Time>,
     mut noises: MessageReader<Noise>,
-    mut spotted: ResMut<Spotted>,
     mut heard: ResMut<Heard>,
 ) {
     let Some(doors) = images
@@ -632,50 +693,91 @@ pub fn detect(
     else {
         return;
     };
-    let b = &player.body;
-    let reach = if controls.torch || sight.lit_at(b.pos) {
-        GUARD_VIEW
-    } else {
-        DARK
-    };
-    spotted.0 = false;
     heard.0 = false;
     let dt = time.delta_secs();
-    // What there is to hear: noises made this frame, and his feet.
-    let mut sounds: Vec<(Vec2, f32)> = noises
+    let suspects: Vec<Suspect> = robbers
+        .iter()
+        .map(|(robber, p, c, inv, gun, _)| {
+            let b = &p.body;
+            let (x, y) = tile_of(b.pos);
+            Suspect {
+                robber,
+                pos: b.pos,
+                going: if b.speed > 1.0 { b.intent } else { b.heading },
+                crouch: b.is_crouching(),
+                reach: if c.torch || sight.lit_at(b.pos) {
+                    GUARD_VIEW
+                } else {
+                    DARK
+                },
+                den: p.hideout(&terrain),
+                allowed: ROBBER.allowed(bank.0.zone(x, y)),
+                act: suspicious(p, armed(inv, gun)),
+                feet: feet(b),
+            }
+        })
+        .collect();
+    // What there is to hear: noises made this frame, and the robbers' feet.
+    let sounds = noises
         .read()
         .filter(|n| n.loud > 0.0)
         .map(|n| (n.at, n.loud))
-        .collect();
-    if feet(b) > 0.0 {
-        sounds.push((b.pos, feet(b)));
-    }
+        .chain(
+            suspects
+                .iter()
+                .filter(|r| r.feet > 0.0)
+                .map(|r| (r.pos, r.feet)),
+        );
     // How far each carries, tile by tile.
     let carried: Vec<(Vec2, Vec<f32>)> = sounds
-        .iter()
-        .map(|&(at, loud)| (at, sight.carry(at, loud, doors)))
+        .map(|(at, loud)| (at, sight.carry(at, loud, doors)))
         .collect();
-    // In a thicket he is hidden, from a guard who did not see him go in,
-    // unless that guard is in it with him.
-    let den = player.hideout();
+    let mut spotted = Vec::new();
     for mut g in &mut guards {
+        if g.out > 0.0 || (!g.sees && g.last_seen.is_none()) {
+            g.wary.clear();
+        }
         if g.out > 0.0 {
             continue;
         }
-        let hidden = den.is_some_and(|d| !d.contains(g.body.pos));
-        g.sees = (g.sees || !hidden)
-            && g.in_cone(b.pos) * sight.seen(b.pos, g.body.pos, reach, b.is_crouching(), doors)
-                > 0.5;
-        spotted.0 |= g.sees;
+        // Whom he sees and will not let be: where they may not be, or seen
+        // doing something suspicious. In a thicket a robber is hidden from a
+        // guard who did not see him go in, unless that guard is in it with him.
+        let mut noticed = Vec::new();
+        for r in &suspects {
+            let watching = g.sees && g.target == Some(r.robber);
+            let hidden = !watching && r.den.is_some_and(|d| !d.contains(g.body.pos));
+            let visible = !hidden
+                && g.in_cone(r.pos) * sight.seen(r.pos, g.body.pos, r.reach, r.crouch, doors) > 0.5;
+            if visible && r.act && !g.wary.contains(&r.robber) {
+                g.wary.push(r.robber);
+            }
+            if visible && (!r.allowed || g.wary.contains(&r.robber)) {
+                noticed.push(r);
+            }
+        }
+        // He keeps to the one he is after, else takes the nearest.
+        let near = |r: &&Suspect| r.pos.distance(g.body.pos);
+        let chosen = noticed
+            .iter()
+            .find(|r| g.target == Some(r.robber))
+            .or_else(|| noticed.iter().min_by(|a, b| near(a).total_cmp(&near(b))));
+        g.sees = chosen.is_some();
+        if let Some(r) = chosen {
+            g.target = Some(r.robber);
+            spotted.push(r.robber);
+        }
         g.unseen = if g.sees { 0.0 } else { g.unseen + dt };
+        let target = suspects.iter().find(|r| g.target == Some(r.robber));
         // Seen, or just out of sight: he goes for where the robber is.
-        if g.sees || (g.last_seen.is_some() && g.unseen < TRACK) {
-            let going = if b.speed > 1.0 { b.intent } else { b.heading };
-            g.last_seen = Some((b.pos, going));
-            g.path = if g.sees && g.body.pos.distance(b.pos) < CATCH {
+        if (g.sees || (g.last_seen.is_some() && g.unseen < TRACK))
+            && let Some(r) = target
+        {
+            g.last_seen = Some((r.pos, r.going));
+            g.path = if g.sees && g.body.pos.distance(r.pos) < CATCH {
                 Vec::new()
             } else {
-                walkable.path_to(g.body.pos, b.pos)
+                walkable.path_to(g.body.pos, r.pos)
             };
         } else if g.unseen - dt < TRACK
             && let Some((at, going)) = g.last_seen
@@ -687,7 +789,7 @@ pub fn detect(
                 .unwrap_or(at);
             g.path = walkable.path_to(g.body.pos, on);
         }
-        // Not after the robber, he goes to look at the nearest thing he hears.
+        // Not after a robber, he goes to look at the nearest thing he hears.
         let after = g.sees || (g.last_seen.is_some() && g.unseen < TRACK);
         let near = |at: &Vec2| at.distance(g.body.pos);
         if !after
@@ -707,32 +809,36 @@ pub fn detect(
         }
         heard.0 |= g.heard.is_some();
     }
+    for (robber, mut p, .., mut s) in &mut robbers {
+        s.0 = spotted.contains(&robber);
+        p.struck = false;
+    }
 }
 
 fn alarm(
-    spotted: Res<Spotted>,
-    shown: Res<Shown>,
     time: Res<Time>,
-    mut since: Local<f32>,
-    mut mark: Query<(&mut Transform, &mut Visibility), With<Alarm>>,
+    robbers: Query<(&Spotted, &Shown)>,
+    mut marks: Query<(&mut Alarm, &mut Transform, &mut Visibility)>,
 ) {
-    let Ok((mut t, mut vis)) = mark.single_mut() else {
-        return;
-    };
-    *since = if spotted.0 {
-        *since + time.delta_secs()
-    } else {
-        0.0
-    };
-    *vis = if spotted.0 {
-        Visibility::Inherited
-    } else {
-        Visibility::Hidden
-    };
-    // It pops up, a little too big at first.
-    let pop = 1.0 - (-12.0 * *since).exp() * (20.0 * *since).cos();
-    t.translation = (shown.pos + vec2(0.0, 36.0)).extend(30.0);
-    t.scale = Vec3::splat(pop);
+    for (mut mark, mut t, mut vis) in &mut marks {
+        let Ok((spotted, shown)) = robbers.get(mark.robber) else {
+            continue;
+        };
+        mark.since = if spotted.0 {
+            mark.since + time.delta_secs()
+        } else {
+            0.0
+        };
+        *vis = if spotted.0 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        // It pops up, a little too big at first.
+        let pop = 1.0 - (-12.0 * mark.since).exp() * (20.0 * mark.since).cos();
+        t.translation = (shown.pos + vec2(0.0, 36.0)).extend(30.0);
+        t.scale = Vec3::splat(pop);
+    }
 }
 
 fn ghost(guards: Query<&Guard>, mut ghosts: Query<(&Ghost, &mut Transform, &mut Visibility)>) {
@@ -760,35 +866,35 @@ fn ghost(guards: Query<&Guard>, mut ghosts: Query<(&Ghost, &mut Transform, &mut 
 pub fn knock(
     keys: Res<ButtonInput<KeyCode>>,
     script: Res<crate::dev::Script>,
-    inventory: Res<crate::inventory::Inventory>,
-    player: Res<Player>,
-    mut reach: ResMut<Reach>,
+    me: Single<(Entity, &mut Player, &Inventory, &mut Reach), With<Me>>,
     mut prompt: ResMut<crate::prompt::Prompt>,
     mut guards: Query<&mut Guard>,
     mut noises: MessageWriter<Noise>,
 ) {
-    let b = &player.body;
+    let (robber, mut player, inventory, mut reach) = me.into_inner();
+    let pos = player.body.pos;
     let behind = |g: &Guard| {
-        let off = b.pos - g.body.pos;
+        let off = pos - g.body.pos;
         g.out <= 0.0
-            && !g.sees
+            && !(g.sees && g.target == Some(robber))
             && off.length() < KNOCK_REACH
             && off
                 .normalize_or_zero()
                 .dot(Vec2::from_angle(g.body.heading))
                 < -0.2
     };
-    let free = !inventory.open && !b.is_rolling();
+    let free = !inventory.open && !player.body.is_rolling();
     let Some(g) = guards.iter().find(|g| free && behind(g)) else {
         return;
     };
-    let at = g.body.pos + (g.body.pos - b.pos).normalize_or_zero() * 40.0;
+    let at = g.body.pos + (g.body.pos - pos).normalize_or_zero() * 40.0;
     prompt.0 = Some((at, "Knock out"));
     if !(keys.just_pressed(KeyCode::KeyE) || script.pressed("Use")) {
         return;
     }
     if let Some(mut g) = guards.iter_mut().find(|g| behind(g)) {
         reach.0 = Some((g.body.pos, 0.0));
+        player.struck = true;
         noises.write(Noise {
             clip: Some(Clip::Knockout),
             at: g.body.pos,

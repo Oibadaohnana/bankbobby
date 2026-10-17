@@ -64,6 +64,22 @@ movement, light and one guard to hide from.
   buys a moment. Otherwise, standing, he looks 10° left and right of the
   way he stopped, and back, over 5 seconds. Out of your sight he is gone,
   not drawn under the fog like the furniture.
+- **Security zones.** Every tile is in a zone: the lobby and everything
+  outside are public (0); the corridor, offices, manager, break room,
+  washrooms and archive are staff only (1); security, the server room and
+  the vault are secure (2). A doorway or window counts as the stricter of
+  its two sides. The robber passes for one of the public: in the lobby or
+  outside a guard lets him be (no **!**), unless he sees him do something
+  suspicious, which so far is knocking a guard out or being armed (pistol in
+  hand, or a shot in the last 20 seconds). A guard who has seen that is
+  after him anywhere, as below, until he loses him and gives up the search.
+  Anywhere else, being seen is enough. Hazard tape on the floor marks
+  every threshold into a stricter zone (yellow into staff, magenta into
+  secure), in the fog too. Step over it and the screen gets a frame in the
+  zone's colour for as long as you are off limits, and a banner ("STAFF
+  ONLY", "SECURE AREA") flashes up for a few seconds. The HUD shows the
+  zone you are in, and **Z** tints all the floors by zone: green public,
+  yellow staff, magenta secure.
 - **An inventory**, DayZ style (Tab): one 8x5 grid, each item taking a
   block of cells (crowbar 4x1, flashlight 2x1, lockpicks 1x1). Drag items
   about with the mouse, R turning the one you
@@ -141,8 +157,22 @@ cargo run            # a random bank
 BB_SEED=1234 cargo run
 ```
 
+Without Nix, install Rust 1.95 or newer with [rustup](https://rustup.rs),
+then `cargo run --release` (the first build takes a few minutes). What else
+each system wants:
+
+- **Debian/Ubuntu:** `sudo apt install pkg-config libasound2-dev libxkbcommon0 mesa-vulkan-drivers`
+- **Fedora:** `sudo dnf install pkgconf alsa-lib-devel libxkbcommon mesa-vulkan-drivers`
+- **Arch:** `sudo pacman -S pkgconf alsa-lib libxkbcommon vulkan-icd-loader` and your GPU's Vulkan driver
+- **Windows:** rustup's default MSVC toolchain (it offers to install the
+  Visual Studio build tools); nothing else.
+- **macOS:** the Xcode command line tools (`xcode-select --install`).
+
+Only ALSA is linked; the window system and Vulkan are opened at run time, so
+a build that starts but shows no window is missing a Vulkan driver.
+
 Inside the game: **Tab** opens the inventory, **1-4** are the quick slots,
-**E** knocks out a guard you are right behind,
+**E** knocks out a guard you are right behind, **Z** tints the floors by zone,
 **F** switches the flashlight (in hand) on and off, **T** then a
 left click sends the guard somewhere, **R** reloads the pistol in hand, **F5** builds a
 new bank, the **mouse wheel** zooms (out to at most 14 tiles above and
@@ -152,7 +182,8 @@ below the robber), and **F11** toggles full screen.
 checks that on 60 seeds every room is reachable, that the same seed always
 gives the same bank, that no opaque box sits where a body can stand, that
 every shelf, cabinet and the like against a wall has open floor in front of
-it, that sight stops at walls and at its range, and that a guard can walk
+it, that every room has its zone (the lobby and the street public, the
+corridor staff, the vault and its door secure), that sight stops at walls and at its range, and that a guard can walk
 from the street into the vault.
 
 ## Looking at it without a window

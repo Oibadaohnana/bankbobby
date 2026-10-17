@@ -4,7 +4,6 @@
 //! tile into a texture the shader draws the ring from.
 
 use crate::movement::Body;
-use crate::player::Player;
 use crate::render::WorldMaterials;
 use crate::sight::{Sight, smoothstep};
 use crate::sound::{Clip, Noise};
@@ -41,10 +40,8 @@ pub struct HearingPlugin;
 
 impl Plugin for HearingPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Ripples>().add_systems(
-            Update,
-            ripple.run_if(resource_exists::<Player>.and_then(resource_exists::<Sight>)),
-        );
+        app.init_resource::<Ripples>()
+            .add_systems(Update, ripple.run_if(resource_exists::<Sight>));
     }
 }
 

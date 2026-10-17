@@ -89,6 +89,25 @@ pub enum RoomKind {
     Vault,
 }
 
+/// Who may be where (`Role::allowed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Zone {
+    Public,
+    Staff,
+    Secure,
+}
+
+impl RoomKind {
+    pub fn zone(self) -> Zone {
+        use RoomKind::*;
+        match self {
+            Lobby => Zone::Public,
+            Corridor | OpenOffice | Office | Manager | Break | Washroom | Archive => Zone::Staff,
+            Security | Server | Vault => Zone::Secure,
+        }
+    }
+}
+
 /// Floor tiles, inclusive.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
@@ -325,6 +344,26 @@ impl Map {
             }
         }
         out
+    }
+
+    /// A room's zone; outdoors public; a doorway, window or wall takes the
+    /// strictest of the rooms beside it, so a step into one is a step in.
+    pub fn zone(&self, x: i32, y: i32) -> Zone {
+        let of = |x: i32, y: i32| {
+            let r = self.at(x, y).room;
+            (r != NO_ROOM).then(|| self.rooms[r as usize].kind.zone())
+        };
+        if !self.inside(x, y) || !self.at(x, y).indoor {
+            return Zone::Public;
+        }
+        of(x, y)
+            .or_else(|| {
+                DIRS.iter()
+                    .filter(|(dx, dy)| self.inside(x + dx, y + dy))
+                    .filter_map(|(dx, dy)| of(x + dx, y + dy))
+                    .max()
+            })
+            .unwrap_or(Zone::Public)
     }
 
     fn at_mut(&mut self, x: i32, y: i32) -> &mut Tile {
@@ -1667,6 +1706,36 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn zones_go_by_room() {
+        for seed in 0..60 {
+            let map = generate(seed);
+            for r in &map.rooms {
+                let want = match r.kind {
+                    RoomKind::Lobby => Some(Zone::Public),
+                    RoomKind::Corridor => Some(Zone::Staff),
+                    RoomKind::Vault => Some(Zone::Secure),
+                    _ => None,
+                };
+                for (x, y) in (r.y0..=r.y1).flat_map(|y| (r.x0..=r.x1).map(move |x| (x, y))) {
+                    assert_eq!(map.zone(x, y), r.kind.zone(), "seed {seed}: {:?}", r.kind);
+                    assert!(want.is_none_or(|z| z == r.kind.zone()), "{:?}", r.kind);
+                }
+            }
+            let (sx, sy) = tile_of(map.spawn);
+            assert_eq!(map.zone(sx, sy), Zone::Public, "seed {seed}: the street");
+            let door = (0..map.h)
+                .flat_map(|y| (0..map.w).map(move |x| (x, y)))
+                .find(|&(x, y)| map.at(x, y).deco & deco::VAULT_DOOR != 0)
+                .unwrap();
+            assert_eq!(
+                map.zone(door.0, door.1),
+                Zone::Secure,
+                "seed {seed}: the vault door"
+            );
         }
     }
 

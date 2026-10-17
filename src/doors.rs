@@ -8,7 +8,7 @@ use crate::guard::Guard;
 use crate::map::{Door, DoorKind, Map, tile_centre};
 use crate::movement::{BODY_MARGIN, TILE};
 use crate::paint;
-use crate::player::{Controls, Player, Reach};
+use crate::player::{Controls, Me, Player, Reach};
 use crate::render::{WorldMaterial, WorldMaterials, WorldPart};
 use crate::sight::Sight;
 use crate::sound::{Clip, Noise};
@@ -33,18 +33,15 @@ pub struct Leaf {
     shown: f32,
     /// Which way across the wall it swings, picked as it starts to open.
     side: f32,
-    /// Opened by the robber, whose arm goes out to it.
-    robber: bool,
+    /// Opened by this robber, whose arm goes out to it.
+    robber: Option<Entity>,
 }
 
 pub struct DoorsPlugin;
 
 impl Plugin for DoorsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            Update,
-            swing.run_if(resource_exists::<Player>.and_then(resource_exists::<Sight>)),
-        );
+        app.add_systems(Update, swing.run_if(resource_exists::<Sight>));
     }
 }
 
@@ -63,7 +60,7 @@ pub fn spawn_doors(
                 open: 0.0,
                 shown: 0.0,
                 side: 1.0,
-                robber: false,
+                robber: None,
             },
             Mesh2d(meshes.add(paint::door_leaf(door.kind))),
             MeshMaterial2d(material.clone()),
@@ -83,19 +80,21 @@ fn near_side(d: Door, eye: Vec2) -> Vec2 {
 #[allow(clippy::too_many_arguments)]
 fn swing(
     time: Res<Time>,
-    player: Res<Player>,
-    controls: Res<Controls>,
+    me: Single<(&Player, &Controls), With<Me>>,
     sight: Res<Sight>,
     guards: Query<&Guard>,
-    mut reach: ResMut<Reach>,
+    mut robbers: Query<(Entity, &Player, &mut Reach)>,
     world_materials: Res<WorldMaterials>,
     mut images: ResMut<Assets<Image>>,
     mut leaves: Query<(&mut Leaf, &mut Transform)>,
     mut noises: MessageWriter<Noise>,
 ) {
-    let walkers: Vec<_> = std::iter::once(&player.body)
-        .chain(guards.iter().map(|g| &g.body))
-        .map(|b| (b.pos, b.speed))
+    let (player, controls) = *me;
+    let walkers: Vec<_> = robbers
+        .iter()
+        .map(|(e, p, _)| (Some(e), &p.body))
+        .chain(guards.iter().map(|g| (None, &g.body)))
+        .map(|(e, b)| (e, b.pos, b.speed))
         .collect();
     let dt = time.delta_secs();
     let mut moved = Vec::new();
@@ -103,7 +102,7 @@ fn swing(
         let d = leaf.door;
         let centre = tile_centre(d.x, d.y);
         let by_hand = d.kind != DoorKind::Glass;
-        let opener = walkers.iter().enumerate().find_map(|(i, &(pos, speed))| {
+        let opener = walkers.iter().find_map(|&(who, pos, speed)| {
             let off = pos - centre;
             let gap = off.dot(d.across).abs();
             let near = if by_hand {
@@ -111,7 +110,7 @@ fn swing(
             } else {
                 off.length() < SENSOR
             };
-            near.then_some((i == 0, off, gap, speed))
+            near.then_some((who, off, gap, speed))
         });
         let near = opener.is_some();
         let was = leaf.open;
@@ -122,9 +121,16 @@ fn swing(
             leaf.robber = robber;
         }
         let (opens, shuts) = (near && was == 0.0, !near && was == 1.0);
-        if by_hand && leaf.robber && (opens || shuts) {
+        if by_hand
+            && (opens || shuts)
+            && let Some((_, _, mut reach)) = leaf.robber.and_then(|r| robbers.get_mut(r).ok())
+        {
             reach.0 = Some((centre, 0.0));
         }
+        let loud = leaf
+            .robber
+            .and_then(|r| robbers.get(r).ok())
+            .is_some_and(|(_, p, _)| !p.body.is_crouching());
         if opens || shuts {
             let clip = if opens {
                 Clip::DoorOpen
@@ -134,11 +140,7 @@ fn swing(
             noises.write(Noise {
                 clip: Some(clip),
                 at: near_side(d, player.body.pos),
-                loud: if leaf.robber && !player.body.is_crouching() {
-                    LOUD
-                } else {
-                    0.0
-                },
+                loud: if loud { LOUD } else { 0.0 },
             });
         }
         // Coming at it fast, it is shoved open in time.

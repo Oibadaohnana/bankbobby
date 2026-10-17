@@ -22,7 +22,8 @@ pub struct RenderPlugin;
 impl Plugin for RenderPlugin {
     fn build(&self, app: &mut App) {
         load_internal_asset!(app, WORLD_SHADER, "shaders/world.wgsl", Shader::from_wgsl);
-        app.add_plugins(Material2dPlugin::<WorldMaterial>::default());
+        app.add_plugins(Material2dPlugin::<WorldMaterial>::default())
+            .init_resource::<ShowZones>();
     }
 }
 
@@ -85,11 +86,16 @@ pub struct WorldMaterials {
     pub all: Vec<Handle<WorldMaterial>>,
     /// Per tile: floor, wall, tint, deco. Rewritten as windows are smashed.
     pub tiles: Handle<Image>,
-    /// Per doorway tile: how shut (r), lying along x (g), glass (b). Rewritten as doors swing.
+    /// Per doorway tile: how shut (r), lying along x (g), glass (b); per tile, its
+    /// `Zone` (a). Rewritten as doors swing.
     pub doors: Handle<Image>,
     /// Per tile, a smash's reach: sixteenths of a tile left (r), how strongly shown (g). Rewritten every frame.
     pub heard: Handle<Image>,
 }
+
+/// Z: the floors tinted by zone.
+#[derive(Resource, Default)]
+pub struct ShowZones(pub bool);
 
 #[derive(Resource, Default)]
 pub struct Lamps {
@@ -147,7 +153,10 @@ pub fn spawn_map(
             0,
         ];
     }
-    let mut doors = grid_image(map, |x, y| shut[map.idx(x, y)]);
+    let mut doors = grid_image(map, |x, y| {
+        let [r, g, b, _] = shut[map.idx(x, y)];
+        [r, g, b, map.zone(x, y) as u8]
+    });
     doors.asset_usage = RenderAssetUsages::default();
     let doors = images.add(doors);
     world_materials.doors = doors.clone();
@@ -236,6 +245,7 @@ pub fn write_params(
     heading: f32,
     torch: bool,
     crouch: bool,
+    zones: bool,
     guard: Vec4,
     world_materials: &WorldMaterials,
     lamps: &Lamps,
@@ -259,6 +269,7 @@ pub fn write_params(
         p.misc.y = near.len() as f32;
         p.misc.z = if torch { 1.0 } else { 0.0 };
         p.misc.w = if crouch { 1.0 } else { 0.0 };
+        p.map.w = if zones { 1.0 } else { 0.0 };
         p.guard = guard;
         for (i, &&(at, colour)) in near.iter().enumerate() {
             p.lights[2 * i] = at;

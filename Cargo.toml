@@ -2,6 +2,8 @@
 name = "bankbobbery"
 version = "0.1.0"
 edition = "2024"
+# Bevy 0.19's own minimum.
+rust-version = "1.95"
 description = "Bank Bobbery — a top-down heist on foot: bims' movement, a generated bank, ray-traced sight"
 
 [dependencies]

@@ -16,6 +16,7 @@ mod sight;
 mod smash;
 mod sound;
 mod throw;
+mod zones;
 
 use bevy::camera::Hdr;
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -24,8 +25,8 @@ use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowMode, WindowResolution};
 
-use crate::movement::{Body, Solids};
-use crate::player::{Player, PlayerPlugin, spawn_robber};
+use crate::movement::Solids;
+use crate::player::{Me, Player, PlayerPlugin, Terrain, spawn_robber};
 use crate::render::{Lamps, RenderPlugin, WorldMaterial, WorldMaterials, WorldPart};
 
 #[derive(Resource)]
@@ -75,6 +76,7 @@ fn main() {
             throw::ThrowPlugin,
             prompt::PromptPlugin,
             guns::GunsPlugin,
+            zones::ZonesPlugin,
             dev::DevPlugin,
         ))
         .insert_resource(ClearColor(Color::srgb(0.01, 0.012, 0.02)))
@@ -196,14 +198,14 @@ fn build_map(
     );
     commands.insert_resource(sight::Sight::new(&map));
     let spawn = dev::tile("BB_SPAWN").unwrap_or(map.spawn);
-    spawn_robber(
+    let me = spawn_robber(
         &mut commands,
         &mut meshes,
         render::things_material(&world_materials),
         spawn,
     );
-    commands.insert_resource(Player {
-        body: Body::new(spawn, std::f32::consts::FRAC_PI_2),
+    commands.entity(me).insert(Me);
+    commands.insert_resource(Terrain {
         solids: Solids::new(map.bounds(), map.solids()),
         cover: map
             .props
@@ -235,19 +237,29 @@ fn build_map(
 #[allow(clippy::too_many_arguments)]
 fn hud(
     current: Option<Res<Current>>,
-    player: Option<Res<Player>>,
-    controls: Res<player::Controls>,
+    me: Single<
+        (
+            &Player,
+            &player::Controls,
+            &guard::Spotted,
+            &guns::Gunplay,
+            &inventory::Inventory,
+        ),
+        With<Me>,
+    >,
+    terrain: Option<Res<Terrain>>,
+    bank: Option<Res<smash::Bank>>,
     order: Res<guard::Order>,
-    spotted: Res<guard::Spotted>,
     heard: Res<guard::Heard>,
-    gun: Res<guns::Gunplay>,
-    inventory: Res<inventory::Inventory>,
     diagnostics: Res<DiagnosticsStore>,
     mut text: Query<&mut Text, With<Hud>>,
 ) {
-    let (Some(current), Some(player), Ok(mut text)) = (current, player, text.single_mut()) else {
+    let (Some(current), Some(terrain), Some(bank), Ok(mut text)) =
+        (current, terrain, bank, text.single_mut())
+    else {
         return;
     };
+    let (player, controls, spotted, gun, inventory) = *me;
     let fps = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
@@ -255,9 +267,9 @@ fn hud(
     let b = &player.body;
     let state = if b.is_rolling() {
         "rolling"
-    } else if player.hidden() {
+    } else if player.hideout(&terrain).is_some() {
         "hidden in the plants"
-    } else if player.in_cover() {
+    } else if player.in_cover(&terrain) {
         "crouching, in cover"
     } else if b.is_crouching() {
         "crouching"
@@ -268,6 +280,14 @@ fn hud(
     } else {
         "standing"
     };
+    let (x, y) = map::tile_of(b.pos);
+    let zone = bank.0.zone(x, y);
+    let off_limits = if guard::ROBBER.allowed(zone) {
+        ""
+    } else {
+        ", off limits"
+    };
+    let zone = format!("zone {} {zone:?}{off_limits}", zone as u8).to_lowercase();
     let torch = if controls.torch { "on" } else { "off" };
     let roll = if b.roll_cooling() > 0.0 {
         "cooling"
@@ -296,8 +316,8 @@ fn hud(
     text.0 = format!(
         "BANK BOBBERY   bank #{}  ({} rooms, {} props, {} lamps)   {:.0} fps\n\
          WASD walk | mouse aim | Shift sprint | C crouch | Space/Alt roll | F flashlight | Tab inventory | 1-4 quick slots\n\
-         E knock out from behind | T then click send the guard | R reload | wheel zoom | F5 new bank | F11 full screen\n\
-         health {}/3   {state}   roll {roll}   flashlight {torch}{pistol}{guard}",
+         E knock out from behind | T then click send the guard | R reload | Z zones | wheel zoom | F5 new bank | F11 full screen\n\
+         health {}/3   {zone}   {state}   roll {roll}   flashlight {torch}{pistol}{guard}",
         current.seed, current.rooms, current.props, current.lamps, fps, gun.health
     );
 }

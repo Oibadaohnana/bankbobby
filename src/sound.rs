@@ -4,7 +4,7 @@
 
 use crate::guard::Guard;
 use crate::movement::{MARCH_SPEED, TILE};
-use crate::player::{Controls, Player, Robber};
+use crate::player::{Controls, Me, Player, Robber};
 use crate::render::WorldMaterials;
 use crate::sight::Sight;
 use bevy::audio::{
@@ -80,8 +80,7 @@ impl Plugin for SoundPlugin {
         }
         app.add_systems(Startup, load).add_systems(
             Update,
-            (feet, noises, steps)
-                .run_if(resource_exists::<Player>.and_then(resource_exists::<Sight>)),
+            (feet, noises, steps).run_if(resource_exists::<Sight>),
         );
     }
 }
@@ -108,18 +107,18 @@ fn load(mut assets: ResMut<Assets<AudioSource>>, mut commands: Commands) {
 
 /// What the robber hears by: where he is, and what he can see.
 #[derive(bevy::ecs::system::SystemParam)]
-struct Ear<'w> {
-    player: Res<'w, Player>,
+struct Ear<'w, 's> {
+    me: Single<'w, 's, (&'static Player, &'static Controls), With<Me>>,
     sight: Res<'w, Sight>,
-    controls: Res<'w, Controls>,
     world_materials: Res<'w, WorldMaterials>,
     images: Res<'w, Assets<Image>>,
 }
 
-impl Ear<'_> {
+impl Ear<'_, '_> {
     /// How loud a sound carrying `range` tiles is from `at`, as `place` in audio.js.
     fn heard(&self, at: Vec2, range: f32) -> f32 {
-        let b = &self.player.body;
+        let (player, controls) = *self.me;
+        let b = &player.body;
         let near = (1.0 - b.pos.distance(at) / (range * TILE))
             .max(0.0)
             .powf(1.5);
@@ -130,7 +129,7 @@ impl Ear<'_> {
             .unwrap_or(&[]);
         let reach = self
             .sight
-            .robber_reach(b.pos, b.heading, self.controls.torch, at);
+            .robber_reach(b.pos, b.heading, controls.torch, at);
         let seen = self.sight.seen(b.pos, at, reach, b.is_crouching(), doors) > 0.1;
         near * if seen { 1.0 } else { WALL }
     }
@@ -180,16 +179,21 @@ fn noises(clips: Res<Clips>, ear: Ear, mut noises: MessageReader<Noise>, mut com
 
 fn steps(
     ear: Ear,
-    mut robber: Query<&mut AudioSink, (With<Robber>, Without<Guard>)>,
+    mut robbers: Query<(&Player, Has<Me>, &mut AudioSink), Without<Guard>>,
     mut guards: Query<(&Guard, &mut AudioSink)>,
 ) {
-    // His own feet at a whisper crouched; a guard's by where he is.
+    // His own feet at a whisper crouched; anyone else's by where he is.
     let pace = |speed: f32| (speed / MARCH_SPEED).clamp(0.0, 1.8);
-    let b = &ear.player.body;
-    if let Ok(mut sink) = robber.single_mut() {
+    for (p, me, mut sink) in &mut robbers {
+        let b = &p.body;
         let walking = !b.is_rolling() && b.speed > 1.0;
         let soft = if b.is_crouching() { 0.4 } else { 1.0 };
-        let level = if walking { MASTER * 0.275 * soft } else { 0.0 };
+        let near = if me { 1.0 } else { ear.heard(b.pos, 9.0) };
+        let level = if walking {
+            MASTER * 0.275 * soft * near
+        } else {
+            0.0
+        };
         sink.set_volume(Volume::Linear(level));
         sink.set_speed(pace(b.speed).clamp(0.7, 1.4));
     }

@@ -8,7 +8,7 @@ use crate::dev::Script;
 use crate::guard::Guard;
 use crate::inventory::{At, GRID, Inventory, Item, Kind, size_of};
 use crate::paint::{self, Frame, Hex, Painter, hex};
-use crate::player::Player;
+use crate::player::{Me, Player};
 use bevy::input::InputSystems;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -39,8 +39,7 @@ pub struct InventoryUiPlugin;
 
 impl Plugin for InventoryUiPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Inventory>()
-            .init_resource::<Drag>()
+        app.init_resource::<Drag>()
             .add_systems(PostStartup, spawn)
             .add_systems(PreUpdate, input.after(InputSystems))
             .add_systems(Update, draw);
@@ -106,10 +105,10 @@ fn near_rects(lay: &Layout, pockets: &[(Kind, u32)]) -> Vec<Rect> {
 
 /// The guard knocked out close enough to go through his pockets.
 fn near_guard<'a>(
-    player: Option<&Player>,
+    player: &Player,
     guards: impl Iterator<Item = (Entity, &'a Guard)>,
 ) -> Option<Entity> {
-    let pos = player?.body.pos;
+    let pos = player.body.pos;
     guards
         .filter(|(_, g)| !g.awake() && g.body.pos.distance(pos) < NEAR)
         .map(|(e, _)| e)
@@ -160,15 +159,14 @@ fn pointer(window: &Window) -> Option<Vec2> {
 fn spawn(
     mut commands: Commands,
     mut materials: ResMut<Assets<ColorMaterial>>,
-    mut meshes: ResMut<Assets<Mesh>>,
     camera: Query<Entity, With<Camera2d>>,
 ) {
     let Ok(camera) = camera.single() else {
         return;
     };
+    // Its mesh comes with the first draw: an empty one upsets the renderer.
     commands.entity(camera).with_child((
         Screen,
-        Mesh2d(meshes.add(Painter::default().build())),
         MeshMaterial2d(materials.add(ColorMaterial::default())),
         Transform::from_xyz(0.0, 0.0, 500.0),
         // Rebuilt every frame: its bounds from the first would be stale.
@@ -191,11 +189,11 @@ fn input(
     mouse: Res<ButtonInput<MouseButton>>,
     script: Res<Script>,
     window: Query<&Window, With<PrimaryWindow>>,
-    player: Option<Res<Player>>,
+    me: Single<(&Player, &mut Inventory), With<Me>>,
     mut guards: Query<(Entity, &mut Guard)>,
-    mut inv: ResMut<Inventory>,
     mut drag: ResMut<Drag>,
 ) {
+    let (player, mut inv) = me.into_inner();
     if keys.just_pressed(KeyCode::Tab) || script.pressed("Inventory") {
         inv.open = !inv.open;
     }
@@ -224,7 +222,7 @@ fn input(
         return;
     };
     let lay = layout(vec2(window.width(), window.height()));
-    let near = near_guard(player.as_deref(), guards.iter());
+    let near = near_guard(player, guards.iter());
     let mut pockets = near.and_then(|e| guards.get_mut(e).ok()).map(|(_, g)| g);
     let in_pockets = |pockets: &Option<Mut<Guard>>| {
         let pockets = pockets.as_ref().map_or(&[][..], |g| &g.pockets[..]);
@@ -351,17 +349,16 @@ fn picture(g: &mut Painter, kind: Kind, turned: bool, r: Rect) {
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
-    inv: Res<Inventory>,
+    me: Single<(&Player, &Inventory), With<Me>>,
     drag: Res<Drag>,
-    player: Option<Res<Player>>,
     guards: Query<(Entity, &Guard)>,
     window: Query<&Window, With<PrimaryWindow>>,
     projection: Query<&Projection, With<Camera2d>>,
-    mut screen: Query<(&Mesh2d, &mut Transform), With<Screen>>,
+    mut screen: Query<(Entity, Option<&Mesh2d>, &mut Transform), With<Screen>>,
     words: Query<Entity, With<Words>>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let (Ok(window), Ok((mesh, mut t)), Ok(words)) =
+    let (Ok(window), Ok((screen, mesh, mut t)), Ok(words)) =
         (window.single(), screen.single_mut(), words.single())
     else {
         return;
@@ -372,10 +369,11 @@ fn draw(
     let win = vec2(window.width(), window.height());
     let lay = layout(win);
     let p = pointer(window);
-    let pockets: &[(Kind, u32)] = near_guard(player.as_deref(), guards.iter())
+    let (player, inv) = *me;
+    let pockets: &[(Kind, u32)] = near_guard(player, guards.iter())
         .and_then(|e| guards.get(e).ok())
         .map_or(&[], |(_, g)| &g.pockets);
-    let near = near_guard(player.as_deref(), guards.iter()).is_some();
+    let near = near_guard(player, guards.iter()).is_some();
     // What is being dragged: one of his, or from the pockets.
     let dragged = drag.id.and_then(|id| {
         if drag.near {
@@ -546,8 +544,17 @@ fn draw(
         picture(&mut g, kind, drag.turned, r);
     }
 
-    if let Some(mut m) = meshes.get_mut(&mesh.0) {
-        *m = g.build();
+    match mesh {
+        Some(m) => {
+            if let Some(mut m) = meshes.get_mut(&m.0) {
+                *m = g.build();
+            }
+        }
+        None => {
+            commands
+                .entity(screen)
+                .insert(Mesh2d(meshes.add(g.build())));
+        }
     }
     commands
         .entity(words)

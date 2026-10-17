@@ -10,7 +10,7 @@ use crate::guard::Guard;
 use crate::inventory::{Inventory, Kind};
 use crate::movement::TILE;
 use crate::paint::{self, hex};
-use crate::player::{Controls, Player, gun_line};
+use crate::player::{Controls, Me, Player, gun_line};
 use crate::render::WorldMaterials;
 use crate::rng::Rng;
 use crate::sight::Sight;
@@ -31,8 +31,8 @@ const GUARD_EVERY: f32 = 0.8;
 const GUARD_SPREAD: f32 = 0.12;
 const HEALTH: u32 = 3;
 
-/// The robber's health and his pistol's state.
-#[derive(Resource)]
+/// A robber's health and his pistol's state.
+#[derive(Component)]
 pub struct Gunplay {
     pub health: u32,
     /// Seconds of a reload left (0: none), till the next shot, since the last.
@@ -79,20 +79,18 @@ pub struct GunsPlugin;
 
 impl Plugin for GunsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Gunplay>()
-            .add_systems(Startup, spawn)
-            .add_systems(
-                Update,
-                (
-                    holster,
-                    trigger,
-                    guard_guns.after(crate::guard::detect),
-                    fade,
-                    reticle,
-                )
-                    .chain()
-                    .run_if(resource_exists::<Player>.and_then(resource_exists::<Sight>)),
-            );
+        app.add_systems(Startup, spawn).add_systems(
+            Update,
+            (
+                holster,
+                trigger,
+                guard_guns.after(crate::guard::detect),
+                fade,
+                reticle,
+            )
+                .chain()
+                .run_if(resource_exists::<Sight>),
+        );
     }
 }
 
@@ -171,12 +169,11 @@ fn streak(commands: &mut Commands, looks: &Looks, from: Vec2, to: Vec2) {
 
 /// Out and away again: the pistol's sounds, a reload cut short.
 fn holster(
-    inventory: Res<Inventory>,
-    player: Res<Player>,
-    mut gun: ResMut<Gunplay>,
+    me: Single<(&Player, &Inventory, &mut Gunplay), With<Me>>,
     mut was: Local<bool>,
     mut noises: MessageWriter<Noise>,
 ) {
+    let (player, inventory, mut gun) = me.into_inner();
     let held = inventory.holds(Kind::Pistol);
     if held != *was {
         let clip = if held { Clip::Unholster } else { Clip::Holster };
@@ -197,21 +194,17 @@ fn trigger(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     script: Res<crate::dev::Script>,
-    controls: Res<Controls>,
-    player: Res<Player>,
+    me: Single<(&Controls, &Player, &mut Inventory, &mut Gunplay), With<Me>>,
     sight: Res<Sight>,
     looks: Res<Looks>,
     world_materials: Res<WorldMaterials>,
     images: Res<Assets<Image>>,
-    mut inventory: ResMut<Inventory>,
-    mut gun: ResMut<Gunplay>,
     mut guards: Query<&mut Guard>,
     mut noises: MessageWriter<Noise>,
     mut commands: Commands,
 ) {
+    let (controls, player, mut inventory, mut gun) = me.into_inner();
     let dt = time.delta_secs();
-    gun.cool -= dt;
-    gun.since += dt;
     let b = &player.body;
     let Some(id) = inventory.held().filter(|_| inventory.holds(Kind::Pistol)) else {
         return;
@@ -291,31 +284,37 @@ fn trigger(
     gun.since = 0.0;
 }
 
-/// A guard who sees the robber armed draws, and fires.
+/// His pistol in hand, or a shot fired lately.
+pub fn armed(inventory: &Inventory, gun: &Gunplay) -> bool {
+    inventory.holds(Kind::Pistol) || gun.since < ARMED_FOR
+}
+
+/// A guard who sees the robber he is after armed draws, and fires at him.
 #[allow(clippy::too_many_arguments)]
 fn guard_guns(
     time: Res<Time>,
-    inventory: Res<Inventory>,
-    player: Res<Player>,
     sight: Res<Sight>,
     looks: Res<Looks>,
     world_materials: Res<WorldMaterials>,
     images: Res<Assets<Image>>,
-    mut gun: ResMut<Gunplay>,
+    mut robbers: Query<(&Player, &Inventory, &mut Gunplay)>,
     mut guards: Query<&mut Guard>,
     mut noises: MessageWriter<Noise>,
     mut commands: Commands,
 ) {
     let dt = time.delta_secs();
-    let armed = inventory.holds(Kind::Pistol) || gun.since < ARMED_FOR;
     let doors = images
         .get(&world_materials.doors)
         .and_then(|i| i.data.as_deref())
         .unwrap_or(&[]);
-    let target = player.body.pos;
     for mut g in &mut guards {
         g.cool -= dt;
-        if !(g.awake() && g.sees && armed) {
+        let aimed = g
+            .target
+            .filter(|_| g.awake() && g.sees)
+            .and_then(|t| robbers.get_mut(t).ok())
+            .filter(|(_, inv, gun)| armed(inv, gun));
+        let Some((p, _, mut gun)) = aimed else {
             if g.gun > 0.0 && g.awake() {
                 noises.write(Noise {
                     clip: Some(Clip::Holster),
@@ -325,7 +324,8 @@ fn guard_guns(
             }
             g.gun = 0.0;
             continue;
-        }
+        };
+        let target = p.body.pos;
         if g.gun == 0.0 {
             noises.write(Noise {
                 clip: Some(Clip::Unholster),
@@ -357,7 +357,7 @@ fn guard_guns(
 
 fn fade(
     time: Res<Time>,
-    mut gun: ResMut<Gunplay>,
+    mut robbers: Query<(&mut Gunplay, Has<Me>)>,
     mut fading: Query<(Entity, &mut Fade)>,
     mut hurt: Query<&mut BackgroundColor, With<Hurt>>,
     mut commands: Commands,
@@ -369,19 +369,22 @@ fn fade(
             commands.entity(e).despawn();
         }
     }
-    gun.hurt = (gun.hurt - dt * 3.0).max(0.0);
-    if let Ok(mut red) = hurt.single_mut() {
-        red.0 = Color::srgba(0.7, 0.0, 0.0, 0.35 * gun.hurt);
+    for (mut gun, me) in &mut robbers {
+        gun.cool -= dt;
+        gun.since += dt;
+        gun.hurt = (gun.hurt - dt * 3.0).max(0.0);
+        if me && let Ok(mut red) = hurt.single_mut() {
+            red.0 = Color::srgba(0.7, 0.0, 0.0, 0.35 * gun.hurt);
+        }
     }
 }
 
 /// On the pointer while the pistol is in hand: light within its reach, grey past it.
 fn reticle(
-    inventory: Res<Inventory>,
-    controls: Res<Controls>,
-    player: Res<Player>,
+    me: Single<(&Inventory, &Controls, &Player), With<Me>>,
     mut marks: Query<(&Reticle, &mut Transform, &mut Visibility)>,
 ) {
+    let (inventory, controls, player) = *me;
     let on = !inventory.open && inventory.holds(Kind::Pistol);
     let b = &player.body;
     for (mark, mut t, mut vis) in &mut marks {

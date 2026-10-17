@@ -5,7 +5,7 @@
 //! - `BB_SCREENSHOT=path.png`: save the frame 30 before the end
 //! - `BB_KEYS="10:+W,40:-W,45:Roll"`: hold (+) or let go (-) of W A S D Shift
 //!   Up Down Left Right at those frames, or press `Roll`, `Torch`, `Crouch`,
-//!   `Inventory`, `Slot1`–`Slot4` or `Smash`, `Throw` or `Fire` (a left click), `Use` (E) or `Reload` once
+//!   `Inventory`, `Slot1`–`Slot4` or `Smash`, `Throw` or `Fire` (a left click), `Use` (E), `Reload` or `Zones` once
 //! - `BB_AIM=degrees`: aim there instead of at the pointer (0 east, 90 north)
 //! - `BB_ZOOM=scale`: world units a pixel (0.7)
 //! - `BB_WINDOW=1400x900`: the window's size

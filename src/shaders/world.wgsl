@@ -6,7 +6,7 @@
 
 struct Params {
     eye: vec4<f32>, // the robber xy, the way he faces (cos, sin)
-    map: vec4<f32>, // the map's size in tiles xy, a tile in world units z
+    map: vec4<f32>, // the map's size in tiles xy, a tile in world units z, floors tinted by zone (1/0)
     misc: vec4<f32>, // mode, lamp count, flashlight on (1/0), crouched (1/0)
     guard: vec4<f32>, // the guard xy, the way he faces (cos, sin); zero for none
     lights: array<vec4<f32>, 256>, // two a lamp: (x, y, reach, power), (r, g, b, 0)
@@ -18,7 +18,7 @@ struct Params {
 // The opaque box's object (0: a wall), indoor, the half-height box's object, in a lit room.
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var extra: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var low_boxes: texture_2d<f32>; // the half-height box
-@group(#{MATERIAL_BIND_GROUP}) @binding(5) var doors: texture_2d<f32>; // how shut, lying along x, glass
+@group(#{MATERIAL_BIND_GROUP}) @binding(5) var doors: texture_2d<f32>; // how shut, lying along x, glass; any tile's zone
 // A smash's reach: sixteenths of a tile of it left, how strongly shown (hearing.rs).
 @group(#{MATERIAL_BIND_GROUP}) @binding(6) var heard: texture_2d<f32>;
 
@@ -65,6 +65,9 @@ const GUARD_VIEW: f32 = 10.0;
 const GUARD_CONE: f32 = 0.7853982;
 const WATCHED: vec3<f32> = vec3<f32>(1.0, 0.42, 0.38);
 const HEARD: vec3<f32> = vec3<f32>(0.70, 0.85, 1.0);
+const ZONE_PUBLIC: vec3<f32> = vec3<f32>(0.35, 0.85, 0.45);
+const ZONE_STAFF: vec3<f32> = vec3<f32>(1.0, 0.78, 0.25);
+const ZONE_SECURE: vec3<f32> = vec3<f32>(0.85, 0.3, 1.0);
 // The run through an opaque box, in world units, that stops a ray fully.
 const STOP_SOFT: f32 = 3.0;
 
@@ -436,6 +439,31 @@ fn shade(albedo: vec3<f32>, glow: bool, ground: bool, at: vec2<f32>) -> vec4<f32
     return vec4<f32>(c, s);
 }
 
+fn zone_at(c: vec2<i32>) -> u32 {
+    return select(0u, u32(round(textureLoad(doors, c, 0).a * 255.0)), in_map(c));
+}
+
+fn zone_colour(z: u32) -> vec3<f32> {
+    return srgb(select(select(ZONE_PUBLIC, ZONE_STAFF, z == 1u), ZONE_SECURE, z == 2u));
+}
+
+// Hazard tape on the stricter side of a floor edge where the zone goes up.
+fn zone_tape(cell: vec2<i32>, f: vec2<f32>, w: vec2<f32>) -> vec4<f32> {
+    let z = zone_at(cell);
+    var sides = array<vec2<i32>, 4>(vec2<i32>(-1, 0), vec2<i32>(1, 0), vec2<i32>(0, -1), vec2<i32>(0, 1));
+    let edge = vec4<f32>(f.x, 1.0 - f.x, f.y, 1.0 - f.y);
+    var d = 1.0;
+    for (var i = 0; i < 4; i++) {
+        let n = cell + sides[i];
+        if zone_at(n) < z && tile_at(n).y == WALL_NONE {
+            d = min(d, edge[i]);
+        }
+    }
+    let k = fract((w.x + w.y) / (0.3 * P.map.z));
+    let dark = smoothstep(0.45, 0.5, k) - smoothstep(0.95, 1.0, k);
+    return vec4<f32>(mix(zone_colour(z), vec3<f32>(0.02), dark), 1.0 - smoothstep(0.1, 0.12, d));
+}
+
 fn hash_u(x: u32) -> u32 {
     var h = x * 747796405u + 2891336453u;
     h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
@@ -726,7 +754,17 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
         if t.y != WALL_NONE {
             c = wall_colour(t.y, cell, f, w, c);
         }
-        return vec4<f32>(shade(srgb(c), false, true, w).rgb, 1.0);
+        let shaded = shade(srgb(c), false, true, w);
+        var lit = shaded.rgb;
+        if t.y == WALL_NONE && in_map(cell) {
+            if P.map.w > 0.5 {
+                lit = mix(lit, zone_colour(zone_at(cell)), 0.3);
+            }
+            // The tape shows in the fog too: he knows the bank's plan.
+            let tape = zone_tape(cell, f, w);
+            lit = mix(lit, tape.rgb, tape.a * mix(0.5, 0.85, shaded.a));
+        }
+        return vec4<f32>(lit, 1.0);
     }
 #ifdef VERTEX_COLORS
     let colour = mesh.color;
