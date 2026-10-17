@@ -1,4 +1,5 @@
-use crate::map::{DoorKind, Map};
+use crate::doors::DoorGrid;
+use crate::map::Map;
 use crate::movement::TILE;
 use crate::paint;
 use bevy::asset::{RenderAssetUsages, load_internal_asset, uuid_handle};
@@ -23,8 +24,17 @@ impl Plugin for RenderPlugin {
     fn build(&self, app: &mut App) {
         load_internal_asset!(app, WORLD_SHADER, "shaders/world.wgsl", Shader::from_wgsl);
         app.add_plugins(Material2dPlugin::<WorldMaterial>::default())
-            .init_resource::<ShowZones>();
+            .init_resource::<ShowZones>()
+            .add_systems(
+                PostUpdate,
+                upload_doors.run_if(resource_exists_and_changed::<DoorGrid>),
+            );
     }
+}
+
+/// Whether this app draws at all: not on a headless server.
+pub fn drawn(app: &App) -> bool {
+    app.is_plugin_added::<bevy::render::RenderPlugin>()
 }
 
 #[derive(ShaderType, Clone, Debug)]
@@ -143,19 +153,10 @@ pub fn spawn_map(
     let (tall, half) = (map.occluders(false), map.occluders(true));
     let occ = images.add(grid_image(map, |x, y| tall.boxes[map.idx(x, y)]));
     let low = images.add(grid_image(map, |x, y| half.boxes[map.idx(x, y)]));
-    let mut shut = vec![[0u8; 4]; map.tiles.len()];
-    for d in map.doors() {
-        let glass = d.kind == DoorKind::Glass;
-        shut[map.idx(d.x, d.y)] = [
-            255,
-            if d.along.x != 0.0 { 255 } else { 0 },
-            if glass { 255 } else { 0 },
-            0,
-        ];
-    }
+    let grid = DoorGrid::new(map);
     let mut doors = grid_image(map, |x, y| {
-        let [r, g, b, _] = shut[map.idx(x, y)];
-        [r, g, b, map.zone(x, y) as u8]
+        let i = map.idx(x, y) * 4;
+        grid.0[i..i + 4].try_into().unwrap()
     });
     doors.asset_usage = RenderAssetUsages::default();
     let doors = images.add(doors);
@@ -228,6 +229,19 @@ pub fn spawn_map(
             )
         })
         .collect();
+}
+
+/// The doors texture follows the doors.
+fn upload_doors(
+    grid: Res<DoorGrid>,
+    world_materials: Res<WorldMaterials>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    if let Some(mut image) = images.get_mut(&world_materials.doors)
+        && let Some(data) = image.data.as_mut()
+    {
+        data.copy_from_slice(&grid.0);
+    }
 }
 
 pub fn things_material(world_materials: &WorldMaterials) -> Handle<WorldMaterial> {

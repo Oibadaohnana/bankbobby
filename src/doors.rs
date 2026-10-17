@@ -9,7 +9,7 @@ use crate::map::{Door, DoorKind, Map, tile_centre};
 use crate::movement::{BODY_MARGIN, TILE};
 use crate::paint;
 use crate::player::{Controls, Me, Player, Reach};
-use crate::render::{WorldMaterial, WorldMaterials, WorldPart};
+use crate::render::{WorldMaterials, WorldPart, things_material};
 use crate::sight::Sight;
 use crate::sound::{Clip, Noise};
 use bevy::prelude::*;
@@ -37,20 +37,45 @@ pub struct Leaf {
     robber: Option<Entity>,
 }
 
+/// Per tile, four bytes: how shut its door is (0 open, 255 shut), lying
+/// along x, glass, and the tile's `Zone`. What sight, hearing and shots
+/// read, and the doors texture is a copy of.
+#[derive(Resource)]
+pub struct DoorGrid(pub Vec<u8>);
+
+impl DoorGrid {
+    pub fn new(map: &Map) -> Self {
+        let mut bytes = Vec::with_capacity(map.tiles.len() * 4);
+        for y in 0..map.h {
+            for x in 0..map.w {
+                bytes.extend([0, 0, 0, map.zone(x, y) as u8]);
+            }
+        }
+        for d in map.doors() {
+            let i = map.idx(d.x, d.y) * 4;
+            bytes[i] = 255;
+            bytes[i + 1] = if d.along.x != 0.0 { 255 } else { 0 };
+            bytes[i + 2] = if d.kind == DoorKind::Glass { 255 } else { 0 };
+        }
+        DoorGrid(bytes)
+    }
+}
+
 pub struct DoorsPlugin;
 
 impl Plugin for DoorsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, swing.run_if(resource_exists::<Sight>));
+        app.add_systems(Update, swing.run_if(resource_exists::<DoorGrid>));
+        if crate::render::drawn(app) {
+            app.add_systems(
+                Update,
+                (dress, show).after(swing).run_if(resource_exists::<Sight>),
+            );
+        }
     }
 }
 
-pub fn spawn_doors(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    material: Handle<WorldMaterial>,
-    map: &Map,
-) {
+pub fn spawn_doors(commands: &mut Commands, map: &Map) {
     for door in map.doors() {
         commands.spawn((
             WorldPart,
@@ -62,10 +87,23 @@ pub fn spawn_doors(
                 side: 1.0,
                 robber: None,
             },
-            Mesh2d(meshes.add(paint::door_leaf(door.kind))),
-            MeshMaterial2d(material.clone()),
-            Transform::from_translation(door.hinge.extend(5.0))
-                .with_rotation(Quat::from_rotation_z(door.along.to_angle())),
+        ));
+    }
+}
+
+fn dress(
+    leaves: Query<(Entity, &Leaf), Added<Leaf>>,
+    world_materials: Res<WorldMaterials>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut commands: Commands,
+) {
+    for (e, leaf) in &leaves {
+        let d = leaf.door;
+        commands.entity(e).insert((
+            Mesh2d(meshes.add(paint::door_leaf(d.kind))),
+            MeshMaterial2d(things_material(&world_materials)),
+            Transform::from_translation(d.hinge.extend(5.0))
+                .with_rotation(Quat::from_rotation_z(d.along.to_angle())),
         ));
     }
 }
@@ -77,19 +115,14 @@ fn near_side(d: Door, eye: Vec2) -> Vec2 {
     centre + d.across * (eye - centre).dot(d.across).signum() * 0.3 * TILE
 }
 
-#[allow(clippy::too_many_arguments)]
 fn swing(
     time: Res<Time>,
-    me: Single<(&Player, &Controls), With<Me>>,
-    sight: Res<Sight>,
     guards: Query<&Guard>,
     mut robbers: Query<(Entity, &Player, &mut Reach)>,
-    world_materials: Res<WorldMaterials>,
-    mut images: ResMut<Assets<Image>>,
-    mut leaves: Query<(&mut Leaf, &mut Transform)>,
+    mut grid: ResMut<DoorGrid>,
+    mut leaves: Query<&mut Leaf>,
     mut noises: MessageWriter<Noise>,
 ) {
-    let (player, controls) = *me;
     let walkers: Vec<_> = robbers
         .iter()
         .map(|(e, p, _)| (Some(e), &p.body))
@@ -97,8 +130,7 @@ fn swing(
         .map(|(e, b)| (e, b.pos, b.speed))
         .collect();
     let dt = time.delta_secs();
-    let mut moved = Vec::new();
-    for (mut leaf, _) in &mut leaves {
+    for mut leaf in &mut leaves {
         let d = leaf.door;
         let centre = tile_centre(d.x, d.y);
         let by_hand = d.kind != DoorKind::Glass;
@@ -139,7 +171,8 @@ fn swing(
             };
             noises.write(Noise {
                 clip: Some(clip),
-                at: near_side(d, player.body.pos),
+                // On the side it was opened from, clear of its own slab.
+                at: centre - d.across * leaf.side * 0.3 * TILE,
                 loud: if loud { LOUD } else { 0.0 },
             });
         }
@@ -150,23 +183,20 @@ fn swing(
         };
         leaf.open += (goal - was).clamp(-dt / rate, dt / rate);
         if leaf.open != was {
-            moved.push((leaf.tile, leaf.open));
+            grid.0[leaf.tile * 4] = ((1.0 - leaf.open) * 255.0) as u8;
         }
     }
-    if !moved.is_empty()
-        && let Some(mut image) = images.get_mut(&world_materials.doors)
-        && let Some(data) = image.data.as_mut()
-    {
-        for (tile, open) in moved {
-            data[tile * 4] = ((1.0 - open) * 255.0) as u8;
-        }
-    }
-    let Some(doors) = images
-        .get(&world_materials.doors)
-        .and_then(|i| i.data.as_deref())
-    else {
-        return;
-    };
+}
+
+/// Each leaf drawn as the robber last saw it.
+fn show(
+    me: Single<(&Player, &Controls), With<Me>>,
+    sight: Res<Sight>,
+    grid: Res<DoorGrid>,
+    mut leaves: Query<(&mut Leaf, &mut Transform)>,
+) {
+    let (player, controls) = *me;
+    let doors = &grid.0[..];
     let b = &player.body;
     for (mut leaf, mut t) in &mut leaves {
         if leaf.shown == leaf.open {

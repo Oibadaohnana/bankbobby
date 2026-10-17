@@ -6,12 +6,12 @@
 //! things and shut doors, or at the first body it reaches, and is heard
 //! `LOUD` tiles off.
 
+use crate::doors::DoorGrid;
 use crate::guard::Guard;
 use crate::inventory::{Inventory, Kind};
 use crate::movement::TILE;
 use crate::paint::{self, hex};
 use crate::player::{Controls, Me, Player, gun_line};
-use crate::render::WorldMaterials;
 use crate::rng::Rng;
 use crate::sight::Sight;
 use crate::sound::{Clip, Noise};
@@ -40,7 +40,16 @@ pub struct Gunplay {
     cool: f32,
     since: f32,
     hurt: f32,
+    /// His pistol is out.
+    drawn: bool,
     rng: Rng,
+}
+
+/// A shot, from the muzzle to where it stopped: drawn as a streak.
+#[derive(Message, Clone, Copy)]
+pub struct Shot {
+    from: Vec2,
+    to: Vec2,
 }
 
 impl Default for Gunplay {
@@ -51,6 +60,7 @@ impl Default for Gunplay {
             cool: 0.0,
             since: f32::INFINITY,
             hurt: 0.0,
+            drawn: false,
             rng: Rng::new(7),
         }
     }
@@ -79,18 +89,16 @@ pub struct GunsPlugin;
 
 impl Plugin for GunsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn).add_systems(
+        app.add_message::<Shot>().add_systems(
             Update,
-            (
-                holster,
-                trigger,
-                guard_guns.after(crate::guard::detect),
-                fade,
-                reticle,
-            )
+            (holster, trigger, guard_guns.after(crate::guard::detect))
                 .chain()
                 .run_if(resource_exists::<Sight>),
         );
+        if crate::render::drawn(app) {
+            app.add_systems(Startup, spawn)
+                .add_systems(Update, (tracers, fade, reticle).after(guard_guns));
+        }
     }
 }
 
@@ -169,119 +177,106 @@ fn streak(commands: &mut Commands, looks: &Looks, from: Vec2, to: Vec2) {
 
 /// Out and away again: the pistol's sounds, a reload cut short.
 fn holster(
-    me: Single<(&Player, &Inventory, &mut Gunplay), With<Me>>,
-    mut was: Local<bool>,
+    mut robbers: Query<(&Player, &Inventory, &mut Gunplay)>,
     mut noises: MessageWriter<Noise>,
 ) {
-    let (player, inventory, mut gun) = me.into_inner();
-    let held = inventory.holds(Kind::Pistol);
-    if held != *was {
-        let clip = if held { Clip::Unholster } else { Clip::Holster };
-        noises.write(Noise {
-            clip: Some(clip),
-            at: player.body.pos,
-            loud: 0.0,
-        });
-        gun.reload = 0.0;
+    for (player, inventory, mut gun) in &mut robbers {
+        let held = inventory.holds(Kind::Pistol);
+        if held != gun.drawn {
+            let clip = if held { Clip::Unholster } else { Clip::Holster };
+            noises.write(Noise {
+                clip: Some(clip),
+                at: player.body.pos,
+                loud: 0.0,
+            });
+            gun.reload = 0.0;
+            gun.drawn = held;
+        }
     }
-    *was = held;
 }
 
-/// The robber's pistol: R reloads, a left click fires.
+/// A robber's pistol: R reloads, a left click fires.
 #[allow(clippy::too_many_arguments)]
 fn trigger(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    script: Res<crate::dev::Script>,
-    me: Single<(&Controls, &Player, &mut Inventory, &mut Gunplay), With<Me>>,
+    mut robbers: Query<(&Controls, &Player, &mut Inventory, &mut Gunplay)>,
     sight: Res<Sight>,
-    looks: Res<Looks>,
-    world_materials: Res<WorldMaterials>,
-    images: Res<Assets<Image>>,
+    grid: Res<DoorGrid>,
     mut guards: Query<&mut Guard>,
     mut noises: MessageWriter<Noise>,
-    mut commands: Commands,
+    mut shots: MessageWriter<Shot>,
 ) {
-    let (controls, player, mut inventory, mut gun) = me.into_inner();
     let dt = time.delta_secs();
-    let b = &player.body;
-    let Some(id) = inventory.held().filter(|_| inventory.holds(Kind::Pistol)) else {
-        return;
-    };
-    let rounds = inventory.items.iter().position(|i| i.kind == Kind::Rounds);
-    if gun.reload > 0.0 {
-        gun.reload -= dt;
-        if gun.reload <= 0.0
-            && let Some(r) = rounds
-        {
-            let n = (MAG - inventory.items[id].count).min(inventory.items[r].count);
-            inventory.items[id].count += n;
-            inventory.items[r].count -= n;
-            if inventory.items[r].count == 0 {
-                inventory.remove(r);
+    for (controls, player, mut inventory, mut gun) in &mut robbers {
+        gun.cool -= dt;
+        gun.since += dt;
+        gun.hurt = (gun.hurt - dt * 3.0).max(0.0);
+        let b = &player.body;
+        let Some(id) = inventory.held().filter(|_| inventory.holds(Kind::Pistol)) else {
+            continue;
+        };
+        let rounds = inventory.items.iter().position(|i| i.kind == Kind::Rounds);
+        if gun.reload > 0.0 {
+            gun.reload -= dt;
+            if gun.reload <= 0.0
+                && let Some(r) = rounds
+            {
+                let n = (MAG - inventory.items[id].count).min(inventory.items[r].count);
+                inventory.items[id].count += n;
+                inventory.items[r].count -= n;
+                if inventory.items[r].count == 0 {
+                    inventory.remove(r);
+                }
             }
+            continue;
         }
-        return;
-    }
-    if inventory.open {
-        return;
-    }
-    if (keys.just_pressed(KeyCode::KeyR) || script.pressed("Reload"))
-        && inventory.items[id].count < MAG
-        && rounds.is_some()
-    {
-        gun.reload = RELOAD;
+        if controls.reload && inventory.items[id].count < MAG && rounds.is_some() {
+            gun.reload = RELOAD;
+            noises.write(Noise {
+                clip: Some(Clip::Reload),
+                at: b.pos,
+                loud: 0.0,
+            });
+            continue;
+        }
+        if !controls.fire
+            || gun.cool > 0.0
+            || inventory.items[id].count == 0
+            || b.is_rolling()
+            || b.is_sprinting()
+        {
+            continue;
+        }
+        let pointer = controls
+            .pointer
+            .unwrap_or(b.pos + Vec2::from_angle(b.heading) * TILE * 4.0);
+        let (from, dir) = gun_line(b.pos, b.heading, pointer);
+        let bodies: Vec<Vec2> = guards
+            .iter()
+            .map(|g| {
+                if g.health > 0 {
+                    g.body.pos
+                } else {
+                    Vec2::INFINITY
+                }
+            })
+            .collect();
+        let (to, hit) = shoot(&sight, &grid.0, from, dir, &bodies);
+        if let Some(i) = hit
+            && let Some(mut g) = guards.iter_mut().nth(i)
+        {
+            g.hit();
+        }
+        shots.write(Shot { from, to });
         noises.write(Noise {
-            clip: Some(Clip::Reload),
-            at: b.pos,
-            loud: 0.0,
+            clip: Some(Clip::Shot),
+            at: from,
+            loud: LOUD,
         });
-        return;
+        inventory.items[id].count -= 1;
+        gun.cool = EVERY;
+        gun.since = 0.0;
     }
-    let click = mouse.just_pressed(MouseButton::Left) || script.pressed("Fire");
-    if !click
-        || gun.cool > 0.0
-        || inventory.items[id].count == 0
-        || b.is_rolling()
-        || b.is_sprinting()
-    {
-        return;
-    }
-    let pointer = controls
-        .pointer
-        .filter(|_| !script.pressed("Fire"))
-        .unwrap_or(b.pos + Vec2::from_angle(b.heading) * TILE * 4.0);
-    let (from, dir) = gun_line(b.pos, b.heading, pointer);
-    let doors = images
-        .get(&world_materials.doors)
-        .and_then(|i| i.data.as_deref())
-        .unwrap_or(&[]);
-    let bodies: Vec<Vec2> = guards
-        .iter()
-        .map(|g| {
-            if g.health > 0 {
-                g.body.pos
-            } else {
-                Vec2::INFINITY
-            }
-        })
-        .collect();
-    let (to, hit) = shoot(&sight, doors, from, dir, &bodies);
-    if let Some(i) = hit
-        && let Some(mut g) = guards.iter_mut().nth(i)
-    {
-        g.hit();
-    }
-    streak(&mut commands, &looks, from, to);
-    noises.write(Noise {
-        clip: Some(Clip::Shot),
-        at: from,
-        loud: LOUD,
-    });
-    inventory.items[id].count -= 1;
-    gun.cool = EVERY;
-    gun.since = 0.0;
 }
 
 /// His pistol in hand, or a shot fired lately.
@@ -294,19 +289,14 @@ pub fn armed(inventory: &Inventory, gun: &Gunplay) -> bool {
 fn guard_guns(
     time: Res<Time>,
     sight: Res<Sight>,
-    looks: Res<Looks>,
-    world_materials: Res<WorldMaterials>,
-    images: Res<Assets<Image>>,
+    grid: Res<DoorGrid>,
     mut robbers: Query<(&Player, &Inventory, &mut Gunplay)>,
     mut guards: Query<&mut Guard>,
     mut noises: MessageWriter<Noise>,
-    mut commands: Commands,
+    mut shots: MessageWriter<Shot>,
 ) {
     let dt = time.delta_secs();
-    let doors = images
-        .get(&world_materials.doors)
-        .and_then(|i| i.data.as_deref())
-        .unwrap_or(&[]);
+    let doors = &grid.0[..];
     for mut g in &mut guards {
         g.cool -= dt;
         let aimed = g
@@ -345,7 +335,7 @@ fn guard_guns(
             gun.health = gun.health.saturating_sub(1);
             gun.hurt = 1.0;
         }
-        streak(&mut commands, &looks, from, to);
+        shots.write(Shot { from, to });
         noises.write(Noise {
             clip: Some(Clip::Shot),
             at: from,
@@ -355,27 +345,28 @@ fn guard_guns(
     }
 }
 
+/// Every shot's streak and flash.
+fn tracers(looks: Res<Looks>, mut shots: MessageReader<Shot>, mut commands: Commands) {
+    for s in shots.read() {
+        streak(&mut commands, &looks, s.from, s.to);
+    }
+}
+
 fn fade(
     time: Res<Time>,
-    mut robbers: Query<(&mut Gunplay, Has<Me>)>,
+    me: Single<&Gunplay, With<Me>>,
     mut fading: Query<(Entity, &mut Fade)>,
     mut hurt: Query<&mut BackgroundColor, With<Hurt>>,
     mut commands: Commands,
 ) {
-    let dt = time.delta_secs();
     for (e, mut f) in &mut fading {
-        f.0 -= dt;
+        f.0 -= time.delta_secs();
         if f.0 <= 0.0 {
             commands.entity(e).despawn();
         }
     }
-    for (mut gun, me) in &mut robbers {
-        gun.cool -= dt;
-        gun.since += dt;
-        gun.hurt = (gun.hurt - dt * 3.0).max(0.0);
-        if me && let Ok(mut red) = hurt.single_mut() {
-            red.0 = Color::srgba(0.7, 0.0, 0.0, 0.35 * gun.hurt);
-        }
+    if let Ok(mut red) = hurt.single_mut() {
+        red.0 = Color::srgba(0.7, 0.0, 0.0, 0.35 * me.hurt);
     }
 }
 

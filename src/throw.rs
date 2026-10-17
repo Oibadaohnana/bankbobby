@@ -3,16 +3,14 @@
 //! guards `LOUD` tiles off hear it and go to look, and it lies on the floor
 //! till one of them pockets it, or the robber picks it up again (E).
 
-use crate::dev::Script;
 use crate::guard::Guard;
 use crate::inventory::{Inventory, Kind};
 use crate::movement::{Solids, TILE};
 use crate::paint;
-use crate::player::{Me, Player, Shown, Swing, Terrain};
+use crate::player::{Controls, Me, Player, Shown, Swing, Terrain};
 use crate::render::{WorldMaterials, WorldPart, things_material};
 use crate::sound::{Clip, Noise};
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
 use std::f32::consts::PI;
 
 const THROW: f32 = 8.0;
@@ -51,12 +49,19 @@ pub struct ThrowPlugin;
 
 impl Plugin for ThrowPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn).add_systems(
+        app.add_systems(
             Update,
-            (aim, throw, fly, pick_up, collect.after(crate::guard::knock))
+            (throw, fly, pick_up, collect.after(crate::guard::knock))
                 .chain()
                 .run_if(resource_exists::<Terrain>),
         );
+        if crate::render::drawn(app) {
+            app.add_systems(Startup, spawn).add_systems(
+                Update,
+                (aim, dress.after(throw), offer.after(crate::guard::offer))
+                    .run_if(resource_exists::<Terrain>),
+            );
+        }
     }
 }
 
@@ -82,28 +87,16 @@ fn spawn(
     }
 }
 
-/// The pointer in the world.
-fn pointer(
-    window: &Query<&Window, With<PrimaryWindow>>,
-    camera: &Query<(&Camera, &GlobalTransform)>,
-) -> Option<Vec2> {
-    let c = window.single().ok()?.cursor_position()?;
-    let (camera, at) = camera.single().ok()?;
-    camera.viewport_to_world_2d(at, c).ok()
-}
-
 /// Coins in hand, the ring round him and the spot under the pointer.
 fn aim(
-    me: Single<(&Inventory, &Player, &Shown), With<Me>>,
+    me: Single<(&Inventory, &Player, &Controls, &Shown), With<Me>>,
     terrain: Res<Terrain>,
-    window: Query<&Window, With<PrimaryWindow>>,
-    camera: Query<(&Camera, &GlobalTransform)>,
     mut marks: Query<(&Aim, &mut Transform, &mut Visibility)>,
 ) {
-    let (inventory, player, shown) = *me;
+    let (inventory, player, controls, shown) = *me;
     let on = !inventory.open && inventory.holds(Kind::Coin);
     let b = &player.body;
-    let spot = pointer(&window, &camera).map(|p| {
+    let spot = controls.pointer.map(|p| {
         landing(
             b.pos + Vec2::from_angle(b.heading) * 16.0,
             p,
@@ -141,49 +134,54 @@ fn landing(from: Vec2, to: Vec2, solids: &Solids) -> Vec2 {
     to
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A left click with coins in hand throws one at the pointer (or, with
+/// none, as far as it goes the way he faces).
 fn throw(
-    mouse: Res<ButtonInput<MouseButton>>,
-    script: Res<Script>,
-    window: Query<&Window, With<PrimaryWindow>>,
-    camera: Query<(&Camera, &GlobalTransform)>,
     terrain: Res<Terrain>,
-    me: Single<(&Player, &mut Inventory, &mut Swing), With<Me>>,
-    coin: Res<CoinMesh>,
-    world_materials: Res<WorldMaterials>,
+    mut robbers: Query<(&Player, &Controls, &mut Inventory, &mut Swing)>,
     mut commands: Commands,
 ) {
-    let (player, mut inventory, mut strike) = me.into_inner();
-    let click = mouse.just_pressed(MouseButton::Left) || script.pressed("Throw");
-    let Some(held) = inventory.held() else {
-        return;
-    };
-    if inventory.open || !inventory.holds(Kind::Coin) || !click {
-        return;
+    for (player, controls, mut inventory, mut strike) in &mut robbers {
+        let Some(held) = inventory.held() else {
+            continue;
+        };
+        if !inventory.holds(Kind::Coin) || !controls.fire {
+            continue;
+        }
+        let b = &player.body;
+        let ahead = Vec2::from_angle(b.heading);
+        let aim = controls.pointer.unwrap_or(b.pos + ahead * THROW * TILE);
+        let from = b.pos + ahead * 16.0;
+        let to = landing(from, aim, &terrain.solids);
+        strike.0 = Some(0.0);
+        commands.spawn((
+            WorldPart,
+            Flying {
+                from,
+                to,
+                age: 0.0,
+                time: (from.distance(to) / (SPEED * TILE)).max(QUICKEST),
+            },
+            Transform::from_translation(from.extend(25.0)),
+        ));
+        inventory.use_one(held);
     }
-    let b = &player.body;
-    let ahead = Vec2::from_angle(b.heading);
-    // At the pointer; scripted, as far as it goes the way he faces.
-    let aim = match pointer(&window, &camera) {
-        Some(p) if !script.pressed("Throw") => p,
-        _ => b.pos + ahead * THROW * TILE,
-    };
-    let from = b.pos + ahead * 16.0;
-    let to = landing(from, aim, &terrain.solids);
-    strike.0 = Some(0.0);
-    commands.spawn((
-        WorldPart,
-        Flying {
-            from,
-            to,
-            age: 0.0,
-            time: (from.distance(to) / (SPEED * TILE)).max(QUICKEST),
-        },
-        Mesh2d(coin.0.clone()),
-        MeshMaterial2d(things_material(&world_materials)),
-        Transform::from_translation(from.extend(25.0)),
-    ));
-    inventory.use_one(held);
+}
+
+/// A coin thrown is drawn.
+fn dress(
+    coin: Res<CoinMesh>,
+    world_materials: Res<WorldMaterials>,
+    coins: Query<Entity, Added<Flying>>,
+    mut commands: Commands,
+) {
+    for e in &coins {
+        commands.entity(e).insert((
+            Mesh2d(coin.0.clone()),
+            MeshMaterial2d(things_material(&world_materials)),
+            Visibility::default(),
+        ));
+    }
 }
 
 /// Up and down again as it goes; landed, it plings.
@@ -227,32 +225,43 @@ fn pick_up(
     }
 }
 
-/// The coin within his reach, if nothing else wants E: E picks it up.
-fn collect(
-    keys: Res<ButtonInput<KeyCode>>,
-    script: Res<Script>,
-    me: Single<(&Player, &mut Inventory), With<Me>>,
-    coins: Query<(Entity, &Transform), With<Dropped>>,
-    mut prompt: ResMut<crate::prompt::Prompt>,
-    mut commands: Commands,
-) {
-    let (player, mut inventory) = me.into_inner();
-    if prompt.0.is_some() || inventory.open {
-        return;
-    }
-    let pos = player.body.pos;
-    let Some((e, at)) = coins
+/// The coin on the floor within his reach.
+fn near(pos: Vec2, coins: &Query<(Entity, &Transform), With<Dropped>>) -> Option<(Entity, Vec2)> {
+    coins
         .iter()
         .map(|(e, t)| (e, t.translation.truncate()))
         .find(|(_, at)| at.distance(pos) < REACH)
-    else {
-        return;
-    };
-    prompt.0 = Some((at + vec2(0.0, 28.0), "Pick up"));
-    if (keys.just_pressed(KeyCode::KeyE) || script.pressed("Use"))
-        && inventory.add(Kind::Coin, 1, None)
+}
+
+/// E, with a coin within his reach, picks it up.
+fn collect(
+    mut robbers: Query<(&Player, &mut Controls, &mut Inventory)>,
+    coins: Query<(Entity, &Transform), With<Dropped>>,
+    mut commands: Commands,
+) {
+    for (player, mut controls, mut inventory) in &mut robbers {
+        if !controls.act {
+            continue;
+        }
+        if let Some((e, _)) = near(player.body.pos, &coins) {
+            controls.act = false;
+            if inventory.add(Kind::Coin, 1, None) {
+                commands.entity(e).despawn();
+            }
+        }
+    }
+}
+
+/// The prompt over a coin he could pick up, if nothing else wants E.
+fn offer(
+    me: Single<&Player, With<Me>>,
+    coins: Query<(Entity, &Transform), With<Dropped>>,
+    mut prompt: ResMut<crate::prompt::Prompt>,
+) {
+    if prompt.0.is_none()
+        && let Some((_, at)) = near(me.body.pos, &coins)
     {
-        commands.entity(e).despawn();
+        prompt.0 = Some((at + vec2(0.0, 28.0), "Pick up"));
     }
 }
 

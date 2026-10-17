@@ -49,6 +49,7 @@ fn ripple(
     time: Res<Time>,
     sight: Res<Sight>,
     world_materials: Res<WorldMaterials>,
+    doors: Res<crate::doors::DoorGrid>,
     mut images: ResMut<Assets<Image>>,
     mut noises: MessageReader<Noise>,
     mut ripples: ResMut<Ripples>,
@@ -64,12 +65,6 @@ fn ripple(
             .filter(|n| matches!(n.clip, Some(Clip::Glass | Clip::Coin)))
             .map(|n| (n.at, n.loud, 0.0)),
     );
-    let Some(doors) = images
-        .get(&world_materials.doors)
-        .and_then(|i| i.data.clone())
-    else {
-        return;
-    };
     let shown = ripples.0.iter().map(|&(at, loud, age)| {
         let strength = 1.0 - smoothstep(FADE.0, FADE.1, age);
         (at, loud * (age / SPREAD).min(1.0), strength)
@@ -87,7 +82,7 @@ fn ripple(
         if reach <= 0.0 {
             continue;
         }
-        for (i, left) in sight.carry(at, reach, &doors).into_iter().enumerate() {
+        for (i, left) in sight.carry(at, reach, &doors.0).into_iter().enumerate() {
             if left > 0.0 && i * 4 + 1 < data.len() {
                 let left = ((left * STEPS).min(255.0) as u8).max(1);
                 data[i * 4] = data[i * 4].max(left);

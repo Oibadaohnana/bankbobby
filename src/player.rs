@@ -5,7 +5,9 @@ use crate::movement::{
     Aabb, BODY_MARGIN, Body, MARCH_SPEED, STEP, Solids, Steer, TILE, approach, wrap_angle,
 };
 use crate::paint;
-use crate::render::{Lamps, ShowZones, WorldMaterial, WorldMaterials, WorldPart, write_params};
+use crate::render::{
+    Lamps, ShowZones, WorldMaterial, WorldMaterials, WorldPart, things_material, write_params,
+};
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -63,6 +65,11 @@ pub struct Controls {
     pub crouch: bool,
     /// The pointer in the world, while it is in the window.
     pub pointer: Option<Vec2>,
+    /// This frame: E (knock out, pick up), a left click (uses what is in
+    /// hand), R (reload). Whatever acts on one may clear it.
+    pub act: bool,
+    pub fire: bool,
+    pub reload: bool,
 }
 
 /// Where he is drawn, between fixed steps, and how far into a crouch.
@@ -144,18 +151,62 @@ pub struct PlayerPlugin;
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Time::<Fixed>::from_seconds(STEP as f64))
-            .add_systems(PreUpdate, read_controls.after(bevy::input::InputSystems))
-            .add_systems(FixedUpdate, step.run_if(resource_exists::<Terrain>))
-            .add_systems(Update, (show, animate, follow, zoom).chain());
+            .add_systems(FixedUpdate, step.run_if(resource_exists::<Terrain>));
+        if crate::render::drawn(app) {
+            app.add_systems(PreUpdate, read_controls.after(crate::guard::order))
+                .add_systems(Update, (dress, show, animate, follow, zoom).chain());
+        }
     }
 }
 
-pub fn spawn_robber(
+pub fn spawn_robber(commands: &mut Commands, at: Vec2) -> Entity {
+    commands
+        .spawn((
+            WorldPart,
+            Robber,
+            Player {
+                body: Body::new(at, std::f32::consts::FRAC_PI_2),
+                struck: false,
+            },
+            Controls::default(),
+            Inventory::default(),
+            crate::guns::Gunplay::default(),
+            crate::guard::Spotted::default(),
+            Shown {
+                pos: at,
+                crouch: 0.0,
+            },
+            Reach::default(),
+            Swing::default(),
+        ))
+        .id()
+}
+
+/// A robber's picture, and the "!" over him.
+fn dress(
+    robbers: Query<(Entity, &Shown), Added<Player>>,
+    world_materials: Res<WorldMaterials>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut commands: Commands,
+) {
+    for (robber, shown) in &robbers {
+        picture(
+            &mut commands,
+            &mut meshes,
+            things_material(&world_materials),
+            robber,
+            shown.pos,
+        );
+    }
+}
+
+fn picture(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     material: Handle<WorldMaterial>,
+    robber: Entity,
     at: Vec2,
-) -> Entity {
+) {
     let p = paint::robber();
     let [foot, knee, arm, glove, crowbar, torch, lens, streak] = [
         p.foot, p.knee, p.arm, p.glove, p.crowbar, p.torch, p.lens, p.streak,
@@ -164,29 +215,9 @@ pub fn spawn_robber(
     let coin = Mesh2d(meshes.add(paint::coin()));
     let pistol = Mesh2d(meshes.add(paint::pistol()));
     let mat = MeshMaterial2d(material);
-    let robber = commands
-        .spawn((
-            WorldPart,
-            Robber,
-            Player {
-                body: Body::new(at, std::f32::consts::FRAC_PI_2),
-                struck: false,
-            },
-            (
-                Controls::default(),
-                Inventory::default(),
-                crate::guns::Gunplay::default(),
-                crate::guard::Spotted::default(),
-                Shown {
-                    pos: at,
-                    crouch: 0.0,
-                },
-                Reach::default(),
-                Swing::default(),
-            ),
-            Transform::from_xyz(at.x, at.y, 10.0),
-            Visibility::default(),
-        ))
+    commands
+        .entity(robber)
+        .insert((Transform::from_xyz(at.x, at.y, 10.0), Visibility::default()))
         .with_children(|r| {
             r.spawn((
                 Mesh2d(meshes.add(p.shadow)),
@@ -288,8 +319,7 @@ pub fn spawn_robber(
                     Visibility::Hidden,
                 ));
             }
-        })
-        .id();
+        });
     commands.spawn((
         WorldPart,
         crate::guard::Alarm::new(robber),
@@ -298,11 +328,11 @@ pub fn spawn_robber(
         Transform::from_xyz(0.0, 0.0, 30.0),
         Visibility::Hidden,
     ));
-    robber
 }
 
 fn read_controls(
     keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
     script: Res<Script>,
     window: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform)>,
@@ -343,7 +373,13 @@ fn read_controls(
     }
     // Only a flashlight in his hand shines; put away, it goes off.
     controls.torch &= inventory.holds(Kind::Flashlight);
-    // The pointer is the inventory's while it is open.
+    // The keys and the pointer are the inventory's while it is open.
+    let shut = !inventory.open;
+    controls.act = shut && (keys.just_pressed(KeyCode::KeyE) || script.pressed("Use"));
+    controls.fire = shut
+        && (mouse.just_pressed(MouseButton::Left)
+            || ["Fire", "Smash", "Throw"].iter().any(|s| script.pressed(s)));
+    controls.reload = shut && (keys.just_pressed(KeyCode::KeyR) || script.pressed("Reload"));
     if inventory.open {
         return;
     }

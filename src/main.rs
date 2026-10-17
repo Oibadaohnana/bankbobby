@@ -18,12 +18,14 @@ mod sound;
 mod throw;
 mod zones;
 
+use bevy::app::ScheduleRunnerPlugin;
 use bevy::camera::Hdr;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::window::{PresentMode, WindowMode, WindowResolution};
+use std::time::Duration;
 
 use crate::movement::Solids;
 use crate::player::{Me, Player, PlayerPlugin, Terrain, spawn_robber};
@@ -47,6 +49,9 @@ fn main() {
     let seed = dev::env("BB_SEED")
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(clock_seed);
+    if std::env::args().any(|a| a == "--server") {
+        return serve(seed);
+    }
     let (w, h) = dev::window_size();
     let smoke = dev::smoke_frames().is_some();
     App::new()
@@ -64,18 +69,12 @@ fn main() {
             ..default()
         }))
         .add_plugins(FrameTimeDiagnosticsPlugin::default())
+        .add_plugins(game())
         .add_plugins((
             RenderPlugin,
-            PlayerPlugin,
-            doors::DoorsPlugin,
-            guard::GuardPlugin,
-            sound::SoundPlugin,
             hearing::HearingPlugin,
             inventory_ui::InventoryUiPlugin,
-            smash::SmashPlugin,
-            throw::ThrowPlugin,
             prompt::PromptPlugin,
-            guns::GunsPlugin,
             zones::ZonesPlugin,
             dev::DevPlugin,
         ))
@@ -156,55 +155,17 @@ fn keys(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_map(
-    mut commands: Commands,
-    mut new_map: ResMut<NewMap>,
-    old: Query<Entity, With<WorldPart>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<WorldMaterial>>,
-    mut world_materials: ResMut<WorldMaterials>,
-    mut lamps: ResMut<Lamps>,
-) {
-    let Some(seed) = new_map.0.take() else {
-        return;
-    };
-    for e in &old {
+/// What the game itself needs of a bank, the server's as much as anyone's:
+/// the doors, the guard, and what sight, walking and hearing go by.
+fn open_bank(commands: &mut Commands, old: &Query<Entity, With<WorldPart>>, seed: u64) -> map::Map {
+    for e in old {
         commands.entity(e).despawn();
     }
     let map = map::generate(seed);
-    render::spawn_map(
-        &mut commands,
-        &map,
-        &mut meshes,
-        &mut images,
-        &mut materials,
-        &mut world_materials,
-        &mut lamps,
-    );
-    doors::spawn_doors(
-        &mut commands,
-        &mut meshes,
-        render::things_material(&world_materials),
-        &map,
-    );
-    guard::spawn_guard(
-        &mut commands,
-        &mut meshes,
-        render::things_material(&world_materials),
-        render::ghost_material(&world_materials),
-        &map,
-    );
+    doors::spawn_doors(commands, &map);
+    guard::spawn_guard(commands, &map);
     commands.insert_resource(sight::Sight::new(&map));
-    let spawn = dev::tile("BB_SPAWN").unwrap_or(map.spawn);
-    let me = spawn_robber(
-        &mut commands,
-        &mut meshes,
-        render::things_material(&world_materials),
-        spawn,
-    );
-    commands.entity(me).insert(Me);
+    commands.insert_resource(doors::DoorGrid::new(&map));
     commands.insert_resource(Terrain {
         solids: Solids::new(map.bounds(), map.solids()),
         cover: map
@@ -220,18 +181,119 @@ fn build_map(
             .map(|p| p.block)
             .collect(),
     });
-    let current = Current {
+    info!(
+        "bank {seed}: {}x{} tiles, {} rooms, {} props, {} lamps",
+        map.w,
+        map.h,
+        map.rooms.len(),
+        map.props.len(),
+        map.lights.len()
+    );
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_map(
+    mut commands: Commands,
+    mut new_map: ResMut<NewMap>,
+    old: Query<Entity, With<WorldPart>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<WorldMaterial>>,
+    mut world_materials: ResMut<WorldMaterials>,
+    mut lamps: ResMut<Lamps>,
+) {
+    let Some(seed) = new_map.0.take() else {
+        return;
+    };
+    let map = open_bank(&mut commands, &old, seed);
+    render::spawn_map(
+        &mut commands,
+        &map,
+        &mut meshes,
+        &mut images,
+        &mut materials,
+        &mut world_materials,
+        &mut lamps,
+    );
+    let spawn = dev::tile("BB_SPAWN").unwrap_or(map.spawn);
+    let me = spawn_robber(&mut commands, spawn);
+    commands.entity(me).insert(Me);
+    commands.insert_resource(Current {
         seed,
         rooms: map.rooms.len(),
         props: map.props.len(),
         lamps: map.lights.len(),
-    };
-    info!(
-        "bank {seed}: {}x{} tiles, {} rooms, {} props, {} lamps",
-        map.w, map.h, current.rooms, current.props, current.lamps
-    );
-    commands.insert_resource(current);
+    });
     commands.insert_resource(smash::Bank(map));
+}
+
+/// `--server`: the bank with nobody watching, as a server runs it.
+fn serve(seed: u64) {
+    App::new()
+        .add_plugins((
+            MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(
+                1.0 / 60.0,
+            ))),
+            bevy::log::LogPlugin::default(),
+        ))
+        .add_plugins(game())
+        .insert_resource(NewMap(Some(seed)))
+        .add_systems(Update, (serve_bank, report).chain())
+        .run();
+}
+
+fn serve_bank(
+    mut commands: Commands,
+    mut new_map: ResMut<NewMap>,
+    old: Query<Entity, With<WorldPart>>,
+) {
+    if let Some(seed) = new_map.0.take() {
+        let map = open_bank(&mut commands, &old, seed);
+        commands.insert_resource(smash::Bank(map));
+    }
+}
+
+/// Every few seconds, what the server's bank is doing.
+fn report(
+    time: Res<Time>,
+    mut next: Local<f32>,
+    robbers: Query<&Player>,
+    guards: Query<&guard::Guard>,
+) {
+    if time.elapsed_secs() < *next {
+        return;
+    }
+    *next = time.elapsed_secs() + 5.0;
+    for g in &guards {
+        info!(
+            "server: {} robbers; guard at {:.0}, {}",
+            robbers.iter().len(),
+            g.body.pos / movement::TILE,
+            if g.awake() { "awake" } else { "out" }
+        );
+    }
+}
+
+/// What runs the game, drawn or not.
+fn game() -> (
+    PlayerPlugin,
+    doors::DoorsPlugin,
+    guard::GuardPlugin,
+    sound::SoundPlugin,
+    smash::SmashPlugin,
+    throw::ThrowPlugin,
+    guns::GunsPlugin,
+) {
+    (
+        PlayerPlugin,
+        doors::DoorsPlugin,
+        guard::GuardPlugin,
+        sound::SoundPlugin,
+        smash::SmashPlugin,
+        throw::ThrowPlugin,
+        guns::GunsPlugin,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

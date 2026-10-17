@@ -3,12 +3,11 @@
 //! sight, walking and the guard's paths all take in, and a crash guards hear
 //! from far off.
 
-use crate::dev::Script;
 use crate::guard::Walkable;
 use crate::inventory::{Inventory, Kind};
-use crate::map::{Map, Wall, deco, tile_centre, tile_of};
+use crate::map::{Map, Wall, tile_centre, tile_of};
 use crate::movement::{Solids, TILE};
-use crate::player::{Me, Player, Swing, Terrain};
+use crate::player::{Controls, Player, Swing, Terrain};
 use crate::render::WorldMaterials;
 use crate::sight::Sight;
 use crate::sound::{Clip, Noise};
@@ -26,6 +25,9 @@ pub struct SmashPlugin;
 impl Plugin for SmashPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, smash.run_if(resource_exists::<Bank>));
+        if crate::render::drawn(app) {
+            app.add_systems(Update, redraw.after(smash).run_if(resource_changed::<Bank>));
+        }
     }
 }
 
@@ -42,44 +44,50 @@ fn window(map: &Map, pos: Vec2, heading: f32) -> Option<(i32, i32)> {
         .map(|(x, y, _)| (x, y))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A left click with the crowbar in hand swings it, and breaks the window
+/// in front.
 fn smash(
-    mouse: Res<ButtonInput<MouseButton>>,
-    script: Res<Script>,
-    me: Single<(&Player, &Inventory, &mut Swing), With<Me>>,
+    mut robbers: Query<(&Player, &Controls, &Inventory, &mut Swing)>,
     mut terrain: ResMut<Terrain>,
     mut bank: ResMut<Bank>,
-    world_materials: Res<WorldMaterials>,
-    mut images: ResMut<Assets<Image>>,
     mut noises: MessageWriter<Noise>,
     mut commands: Commands,
 ) {
-    let (player, inventory, mut swing) = me.into_inner();
-    let click = mouse.just_pressed(MouseButton::Left) || script.pressed("Smash");
-    if inventory.open || !inventory.holds(Kind::Crowbar) || !click {
-        return;
+    for (player, controls, inventory, mut swing) in &mut robbers {
+        if !inventory.holds(Kind::Crowbar) || !controls.fire {
+            continue;
+        }
+        swing.0 = Some(0.0);
+        let b = &player.body;
+        let Some((x, y)) = window(&bank.0, b.pos, b.heading) else {
+            continue;
+        };
+        let map = &mut bank.0;
+        map.smash(x, y);
+        noises.write(Noise {
+            clip: Some(Clip::Glass),
+            at: tile_centre(x, y),
+            loud: LOUD,
+        });
+        terrain.solids = Solids::new(map.bounds(), map.solids());
+        commands.insert_resource(Walkable::new(map));
+        commands.insert_resource(Sight::new(map));
     }
-    swing.0 = Some(0.0);
-    let b = &player.body;
-    let Some((x, y)) = window(&bank.0, b.pos, b.heading) else {
-        return;
-    };
-    let map = &mut bank.0;
-    map.smash(x, y);
-    noises.write(Noise {
-        clip: Some(Clip::Glass),
-        at: tile_centre(x, y),
-        loud: LOUD,
-    });
-    terrain.solids = Solids::new(map.bounds(), map.solids());
-    commands.insert_resource(Walkable::new(map));
-    commands.insert_resource(Sight::new(map));
+}
+
+/// The tiles texture follows the bank.
+fn redraw(
+    bank: Res<Bank>,
+    world_materials: Res<WorldMaterials>,
+    mut images: ResMut<Assets<Image>>,
+) {
     if let Some(mut image) = images.get_mut(&world_materials.tiles)
         && let Some(data) = image.data.as_mut()
     {
-        let i = map.idx(x, y) * 4;
-        data[i + 1] = Wall::None as u8;
-        data[i + 3] |= deco::SHARDS;
+        for (i, t) in bank.0.tiles.iter().enumerate() {
+            data[i * 4 + 1] = t.wall as u8;
+            data[i * 4 + 3] = t.deco;
+        }
     }
 }
 

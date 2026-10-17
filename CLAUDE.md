@@ -29,6 +29,8 @@ game is. This file covers how to work on it.
 - To check the frame rate, add `BB_UNPACED=1` and read the "smoke run: …
   fps" line. On the RX 7800 XT, in a dev build, it is about 800 fps at
   1400×900 (720 with the flashlight off, 760 with it on in a dark room).
+- `BB_SEED=6 target/debug/bankbobbery --server` runs the bank headless, as
+  a server would (no window, no GPU), logging the guard every 5 s.
 - `SEED=n cargo test print_map -- --ignored --nocapture` prints a map as
   ASCII (`#` brick, `=` drywall, `V` vault, `:` glass, `D` door, `o`
   furniture, letters for rooms).
@@ -37,16 +39,17 @@ game is. This file covers how to work on it.
 
 | file | what it does |
 | --- | --- |
+| `src/main.rs` | `game()`, the plugins that run the game whether drawn or not; the client (window, camera, HUD, `build_map`) and `--server` (`serve`: `MinimalPlugins` and `game()`); `open_bank`, what both need of a new bank |
 | `src/movement.rs` | bims' steered walk: `Body`, `Steer`, `Solids`, `Aabb::push_out_round`. Pure arithmetic, stepped at 60 Hz. |
 | `src/map.rs` | the generator: tiles, rooms, props, lamps; `solids()` for movement, `occluders()` for the ray tracer; `Zone` per room kind and `Map::zone(x, y)` (outside public, a doorway the stricter side) |
 | `src/paint.rs` | `Painter` (vertex-coloured triangles) and every prop's, the robber's and the guard's picture |
 | `src/render.rs` | `WorldMaterial`, the grid textures, spawning a map, writing the robber, the flashlight and the lamps each frame; `ShowZones` for the shader |
 | `src/shaders/world.wgsl` | the per-pixel ray tracing (lamp and flashlight shadows), the procedural floors and walls, the zones' hazard tape (`zone_tape`) and the Z tint |
 | `src/player.rs` | a robber is an entity (`spawn_robber`: `Player`, `Controls`, `Inventory`, `Gunplay`, `Spotted`, `Shown`, `Reach`, `Swing`, his picture's parts as descendants), `Me` the one this machine plays; `Terrain` (solids, cover, thickets) is shared; input → `Me`'s `Controls` (PreUpdate), every robber's fixed step (FixedUpdate), the pictures blended between steps, camera, zoom |
-| `src/doors.rs` | door leaves (`Map::doors`): pushed open within reach (and `Reach` for his arm), the glass entrance by sensor; write how shut each is into the doors texture |
+| `src/doors.rs` | door leaves (`Map::doors`): pushed open within reach (and `Reach` for his arm), the glass entrance by sensor; how shut each is goes into `DoorGrid` (bytes per tile, read by sight, hearing and shots, copied to the doors texture), the leaves drawn as `Me` last saw them |
 | `src/guard.rs` | the guard: T then a click gives him a path over `Map::free` tiles, his fixed step along it, his picture; seeing a robber (`detect`, every robber; he keeps to his `target`, else the nearest) he chases, losing him he runs to `last_seen`, marked by the robber's ghost; hearing a `Noise` or the robber's feet (`Sight::carry` reaching his tile) he goes to look, marked by a "?"; the "!"; E from behind knocks him out (`out`, `fall`: lying, blind and deaf, a "Zz"); `Role::allowed(Zone)` (the robber is `ROBBER`, public): where he is allowed a guard ignores him unless he sees a `suspicious` act (a knockout, being armed), which makes him `wary`, after him anywhere until `last_seen` is gone |
 | `src/hearing.rs` | how far the robber's feet carry (`feet`), and the ring showing how far a smash reaches: `Sight::carry` per tile into the `heard` texture (tiles of reach left), which the shader draws a faint ring from where it runs out |
-| `src/sight.rs` | the shader's `seen` on the CPU over the same grids and the doors texture's bytes, for the guard |
+| `src/sight.rs` | the shader's `seen` on the CPU over the same grids and `DoorGrid`'s bytes, for the guard |
 | `src/inventory.rs` | the gear: items (a stack of coins is one, `count`) on cells of one grid (`GRID`) or in the hands, `fits`/`put`/`stow`/`add`/`remove`, quick slots |
 | `src/inventory_ui.rs` | the Tab screen and the quick-slot bar (and the VICINITY panel of a knocked-out guard's pockets close by): one mesh rebuilt every frame (a child of the camera, scaled by its zoom, in logical pixels from the window's middle), UI text over it, drag and drop |
 | `src/smash.rs` | the crowbar's left click: the window in front breaks (`Map::smash`), and everything built from the map is rebuilt |
@@ -98,9 +101,18 @@ game is. This file covers how to work on it.
   and the guard's "!", which must read in the dark.
   Screens, LEDs and the like are ordinary paint, or they shine in a dark
   room. Glow can go past white for the bloom.
-- **The zone rides in the doors texture's alpha** (`Map::zone`, written
-  once per map), for the Z tint (`P.map.w`). doors.rs only rewrites `r`, and
-  sight.rs ignores `a`; keep it that way, or give zones their own texture.
+- **The zone rides in `DoorGrid`'s fourth byte** (`Map::zone`, written
+  once per map), so in the doors texture's alpha, for the tape and the Z
+  tint (`P.map.w`). doors.rs only rewrites the first byte, and sight.rs
+  ignores the fourth; keep it that way, or give zones their own texture.
+- **Game or drawing.** Each plugin adds what the game does always, and what
+  is drawn, heard or read from the keys only `if render::drawn(app)`: a
+  `--server` has no window, no assets, no `Me`. So a game system never reads
+  keys, the mouse, a texture or `Me`; a robber's E, left click and R reach it
+  as `Controls::act`/`fire`/`reload`, and what it does is shown through
+  messages (`Noise`, `guns::Shot`) and state. Pictures are added by the
+  client (`dress`, on `Added<Player>`, `Added<Guard>`, `Added<Leaf>`, a
+  coin's `Added<Flying>`).
 - **`sees` means noticed, not merely in view.** In a zone the robber may be
   in, `detect` leaves `sees` false unless the guard is `wary`, so the "!",
   his gun (guns.rs) and the thicket rule follow it.
@@ -147,8 +159,9 @@ game is. This file covers how to work on it.
   if he is in the same thicket.
 - **Everything spawned for a map carries `WorldPart`.** F5 despawns all of
   them and builds the next map.
-- **The doors and tiles textures are rewritten at run time** (doors swing,
-  windows get smashed), so they keep their data in the main world
+- **The doors and tiles textures are rewritten at run time**, copied from
+  `DoorGrid` (`render::upload_doors`) and from `smash::Bank` as windows are
+  smashed (`smash::redraw`), so they keep their data in the main world
   (`RenderAssetUsages::default()`); the others are render-world only and
   have no data to write. A smash also rebuilds what came from the map: the
   `Terrain`'s solids, the guard's `Walkable` and `Sight`, from `smash::Bank`,

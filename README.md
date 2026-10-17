@@ -171,6 +171,9 @@ each system wants:
 Only ALSA is linked; the window system and Vulkan are opened at run time, so
 a build that starts but shows no window is missing a Vulkan driver.
 
+`bankbobbery --server` runs the bank with no window, as the multiplayer
+server will (`BB_SEED` picks the bank). Nobody can join it yet.
+
 Inside the game: **Tab** opens the inventory, **1-4** are the quick slots,
 **E** knocks out a guard you are right behind, **Z** tints the floors by zone,
 **F** switches the flashlight (in hand) on and off, **T** then a

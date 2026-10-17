@@ -2,10 +2,10 @@
 //! with distance, and quieter still (`WALL`) where the robber cannot see.
 //! Doors are one-shots; footsteps a loop on each walker, at the pace he goes.
 
+use crate::doors::DoorGrid;
 use crate::guard::Guard;
 use crate::movement::{MARCH_SPEED, TILE};
 use crate::player::{Controls, Me, Player, Robber};
-use crate::render::WorldMaterials;
 use crate::sight::Sight;
 use bevy::audio::{
     AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource, PlaybackSettings, Volume,
@@ -75,12 +75,13 @@ impl Plugin for SoundPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<Noise>();
         // A smoke run is silent: nobody is listening, and somebody nearby might be.
-        if crate::dev::smoke_frames().is_some() {
+        if crate::dev::smoke_frames().is_some() || !crate::render::drawn(app) {
             return;
         }
         app.add_systems(Startup, load).add_systems(
             Update,
-            (feet, noises, steps).run_if(resource_exists::<Sight>),
+            (feet, noises, steps)
+                .run_if(resource_exists::<Sight>.and_then(resource_exists::<DoorGrid>)),
         );
     }
 }
@@ -110,8 +111,7 @@ fn load(mut assets: ResMut<Assets<AudioSource>>, mut commands: Commands) {
 struct Ear<'w, 's> {
     me: Single<'w, 's, (&'static Player, &'static Controls), With<Me>>,
     sight: Res<'w, Sight>,
-    world_materials: Res<'w, WorldMaterials>,
-    images: Res<'w, Assets<Image>>,
+    doors: Res<'w, DoorGrid>,
 }
 
 impl Ear<'_, '_> {
@@ -122,11 +122,7 @@ impl Ear<'_, '_> {
         let near = (1.0 - b.pos.distance(at) / (range * TILE))
             .max(0.0)
             .powf(1.5);
-        let doors = self
-            .images
-            .get(&self.world_materials.doors)
-            .and_then(|i| i.data.as_deref())
-            .unwrap_or(&[]);
+        let doors = &self.doors.0;
         let reach = self
             .sight
             .robber_reach(b.pos, b.heading, controls.torch, at);

@@ -7,6 +7,7 @@
 //! sees him do something suspicious.
 
 use crate::dev;
+use crate::doors::DoorGrid;
 use crate::guns::{Gunplay, armed};
 use crate::hearing::feet;
 use crate::inventory::Inventory;
@@ -15,7 +16,7 @@ use crate::movement::Aabb;
 use crate::movement::{BODY_MARGIN, Body, MARCH_SPEED, STEP, Solids, Steer, TILE, approach};
 use crate::paint;
 use crate::player::{Controls, Me, Player, Reach, Shown, Terrain};
-use crate::render::{WorldMaterial, WorldMaterials, WorldPart};
+use crate::render::{WorldMaterial, WorldMaterials, WorldPart, ghost_material, things_material};
 use crate::sight::{DARK, Sight, VIEW, smoothstep};
 use crate::sound::{Clip, Noise};
 use bevy::prelude::*;
@@ -171,40 +172,70 @@ pub struct GuardPlugin;
 
 impl Plugin for GuardPlugin {
     fn build(&self, app: &mut App) {
+        let ready = resource_exists::<Terrain>.and_then(resource_exists::<Sight>);
         app.init_resource::<Order>()
             .init_resource::<Heard>()
-            .add_systems(
+            .add_systems(FixedUpdate, walk.run_if(resource_exists::<Terrain>))
+            .add_systems(Update, (knock, detect).chain().run_if(ready.clone()));
+        if crate::render::drawn(app) {
+            app.add_systems(
                 PreUpdate,
                 order
                     .after(bevy::input::InputSystems)
                     .run_if(resource_exists::<Walkable>),
             )
-            .add_systems(FixedUpdate, walk.run_if(resource_exists::<Terrain>))
             .add_systems(
                 Update,
-                (knock, show, detect, alarm, ghost, puzzled, asleep)
+                (dress, offer, show, alarm, ghost, puzzled, asleep)
                     .chain()
-                    .run_if(resource_exists::<Terrain>.and_then(resource_exists::<Sight>)),
+                    .after(detect)
+                    .run_if(ready),
             );
+        }
     }
 }
 
-pub fn spawn_guard(
+pub fn spawn_guard(commands: &mut Commands, map: &Map) {
+    let free = map.free();
+    let at = dev::tile("BB_GUARD").unwrap_or_else(|| post(map, &free));
+    commands.spawn((WorldPart, Guard::new(at)));
+    commands.insert_resource(Walkable::new(map));
+}
+
+/// A guard's picture, the robber's ghost where he last saw him, his "Zz"
+/// and his "?".
+fn dress(
+    guards: Query<(Entity, &Guard), Added<Guard>>,
+    world_materials: Res<WorldMaterials>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut commands: Commands,
+) {
+    for (guard, g) in &guards {
+        picture(
+            &mut commands,
+            &mut meshes,
+            things_material(&world_materials),
+            ghost_material(&world_materials),
+            guard,
+            g.body.pos,
+        );
+    }
+}
+
+fn picture(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     material: Handle<WorldMaterial>,
     ghost: Handle<WorldMaterial>,
-    map: &Map,
+    guard: Entity,
+    at: Vec2,
 ) {
-    let free = map.free();
-    let at = dev::tile("BB_GUARD").unwrap_or_else(|| post(map, &free));
     let p = paint::guard();
     let [foot, arm, glove] = [p.foot, p.arm, p.glove].map(|m| Mesh2d(meshes.add(m)));
     let mat = MeshMaterial2d(material);
-    let guard = commands
-        .spawn((
-            WorldPart,
-            Guard::new(at),
+    commands
+        .entity(guard)
+        .insert((
             Transform::from_translation(at.extend(9.0)),
             Visibility::default(),
         ))
@@ -254,8 +285,7 @@ pub fn spawn_guard(
                 mat.clone(),
                 Transform::from_xyz(2.0, 0.0, 0.5),
             ));
-        })
-        .id();
+        });
     // The robber standing, without his tools.
     let r = paint::robber();
     let parts = [
@@ -299,7 +329,6 @@ pub fn spawn_guard(
         Transform::from_xyz(0.0, 0.0, 29.0),
         Visibility::Hidden,
     ));
-    commands.insert_resource(Walkable::new(map));
 }
 
 /// The free tile nearest the middle of the security room, else the lobby.
@@ -562,7 +591,7 @@ impl Guard {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn order(
+pub fn order(
     keys: Res<ButtonInput<KeyCode>>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     window: Query<&Window, With<PrimaryWindow>>,
@@ -681,18 +710,12 @@ pub fn detect(
         &mut Spotted,
     )>,
     mut guards: Query<&mut Guard>,
-    world_materials: Res<WorldMaterials>,
-    images: Res<Assets<Image>>,
+    grid: Res<DoorGrid>,
     time: Res<Time>,
     mut noises: MessageReader<Noise>,
     mut heard: ResMut<Heard>,
 ) {
-    let Some(doors) = images
-        .get(&world_materials.doors)
-        .and_then(|i| i.data.as_deref())
-    else {
-        return;
-    };
+    let doors = &grid.0[..];
     heard.0 = false;
     let dt = time.delta_secs();
     let suspects: Vec<Suspect> = robbers
@@ -860,39 +883,34 @@ fn ghost(guards: Query<&Guard>, mut ghosts: Query<(&Ghost, &mut Transform, &mut 
     }
 }
 
-/// E, right behind a guard who does not see him: the robber knocks him out
-/// (the prompt on the guard's far side from him).
-#[allow(clippy::too_many_arguments)]
+/// Whether a robber at `pos` is right behind `g`, who does not see him: E
+/// knocks him out.
+fn behind(robber: Entity, pos: Vec2, g: &Guard) -> bool {
+    let off = pos - g.body.pos;
+    g.out <= 0.0
+        && !(g.sees && g.target == Some(robber))
+        && off.length() < KNOCK_REACH
+        && off
+            .normalize_or_zero()
+            .dot(Vec2::from_angle(g.body.heading))
+            < -0.2
+}
+
+/// E, right behind a guard who does not see him: the robber knocks him out.
 pub fn knock(
-    keys: Res<ButtonInput<KeyCode>>,
-    script: Res<crate::dev::Script>,
-    me: Single<(Entity, &mut Player, &Inventory, &mut Reach), With<Me>>,
-    mut prompt: ResMut<crate::prompt::Prompt>,
+    mut robbers: Query<(Entity, &mut Player, &mut Controls, &mut Reach)>,
     mut guards: Query<&mut Guard>,
     mut noises: MessageWriter<Noise>,
 ) {
-    let (robber, mut player, inventory, mut reach) = me.into_inner();
-    let pos = player.body.pos;
-    let behind = |g: &Guard| {
-        let off = pos - g.body.pos;
-        g.out <= 0.0
-            && !(g.sees && g.target == Some(robber))
-            && off.length() < KNOCK_REACH
-            && off
-                .normalize_or_zero()
-                .dot(Vec2::from_angle(g.body.heading))
-                < -0.2
-    };
-    let free = !inventory.open && !player.body.is_rolling();
-    let Some(g) = guards.iter().find(|g| free && behind(g)) else {
-        return;
-    };
-    let at = g.body.pos + (g.body.pos - pos).normalize_or_zero() * 40.0;
-    prompt.0 = Some((at, "Knock out"));
-    if !(keys.just_pressed(KeyCode::KeyE) || script.pressed("Use")) {
-        return;
-    }
-    if let Some(mut g) = guards.iter_mut().find(|g| behind(g)) {
+    for (robber, mut player, mut controls, mut reach) in &mut robbers {
+        let pos = player.body.pos;
+        if !controls.act || player.body.is_rolling() {
+            continue;
+        }
+        let Some(mut g) = guards.iter_mut().find(|g| behind(robber, pos, g)) else {
+            continue;
+        };
+        controls.act = false;
         reach.0 = Some((g.body.pos, 0.0));
         player.struck = true;
         noises.write(Noise {
@@ -904,6 +922,22 @@ pub fn knock(
         g.path.clear();
         g.last_seen = None;
         g.heard = None;
+    }
+}
+
+/// The prompt, on the far side of a guard he could knock out.
+pub fn offer(
+    me: Single<(Entity, &Player), With<Me>>,
+    guards: Query<&Guard>,
+    mut prompt: ResMut<crate::prompt::Prompt>,
+) {
+    let (robber, player) = *me;
+    let pos = player.body.pos;
+    if let Some(g) = guards.iter().find(|g| behind(robber, pos, g))
+        && !player.body.is_rolling()
+    {
+        let at = g.body.pos + (g.body.pos - pos).normalize_or_zero() * 40.0;
+        prompt.0 = Some((at, "Knock out"));
     }
 }
 
