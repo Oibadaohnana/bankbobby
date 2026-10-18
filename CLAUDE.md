@@ -30,7 +30,12 @@ game is. This file covers how to work on it.
   fps" line. On the RX 7800 XT, in a dev build, it is about 800 fps at
   1400×900 (720 with the flashlight off, 760 with it on in a dark room).
 - `BB_SEED=6 target/debug/bankbobbery --server` runs the bank headless, as
-  a server would (no window, no GPU), logging the guard every 5 s.
+  a server would (no window, no GPU), logging the guard every 5 s, and
+  listens on `ws://127.0.0.1:8791` (`HOST`, `PORT`).
+  `./hidden target/debug/bankbobbery --connect ws://127.0.0.1:8791` joins it
+  (`BB_KEYS` and `BB_AIM` work, `BB_SPAWN` does not: the server places him).
+  Start the server with `setsid … < /dev/null &`, and kill it by name
+  (`kill $(pgrep -x bankbobbery)`): `pkill -f` matches its own shell.
 - `SEED=n cargo test print_map -- --ignored --nocapture` prints a map as
   ASCII (`#` brick, `=` drywall, `V` vault, `:` glass, `D` door, `o`
   furniture, letters for rooms).
@@ -58,6 +63,7 @@ game is. This file covers how to work on it.
 | `src/guns.rs` | pistols: the robber's aimed by `player::gun_line` (bims' carry onto the pointer), fired and reloaded, the guard's drawn when his target is `armed` and seen; hitscan `shoot` (`Sight::stops`), tracers, the reticle, health (`Gunplay`) |
 | `src/sound.rs` | the old game's door and footstep samples (`sounds/*.ogg`, embedded): `Noise` messages and walkers' loops, placed by distance and sight as `audio.js` did |
 | `src/zones.rs` | Z toggles `ShowZones`; off limits (`ROBBER.allowed`), a frame round the screen and a banner flashing in as he steps in, in the zone's colour (as world.wgsl's `ZONE_*`) |
+| `src/net.rs` | lightyear 0.30.1 over WebSockets, raw connection (no netcode keys): the protocol (`Player` predicted for its owner and interpolated for the rest, `Guard` interpolated, `Inventory`, `Gunplay`, `Spotted`, `Leaf`, `BankState`; `Noise` and `Shot` as messages), `Input` (a tick of `Controls`), `ServerPlugin` (a robber per player, guards and leaves shared, smashed windows in `BankState`) and `ClientPlugin` (`Online`, `Me` on the robber it `Controlled`s, presses kept in `Pending` till the next tick) |
 | `src/dev.rs` | the `BB_*` switches for headless runs |
 
 ## Things easy to get wrong
@@ -122,6 +128,15 @@ game is. This file covers how to work on it.
   the map is built); what the world does (the step, guards, doors, hearing)
   goes over every robber. Robbers are not hit by robbers' shots yet, and
   only `Me`'s flashlight lights the world (`write_params`).
+- **Online, the game is the server's.** With `net::Online` every game
+  system but `player::step` is off (`run_if(net::offline)`), and `step`
+  skips `Interpolated` robbers: a client steps only its own, from
+  `ActionState<Input>` (`take_input`), and lightyear replays those steps on
+  a rollback, so `step` must stay a pure function of `Player`, `Controls`
+  and `Terrain`. Anything a client only draws (a leaf's `Drawn`, `Shown`)
+  lives in its own component: a replicated one is overwritten by the
+  server's. Not sent yet: coins, the Tab screen's drags and pockets, other
+  robbers' `Controls` (so their flashlights are off).
 - **Noises are messages** (`sound::Noise`): a sample to play, if there is
   one, and `loud`, how many tiles off a guard hears it. The sound plugin
   plays them, the guard listens to the same ones, and hearing.rs shows

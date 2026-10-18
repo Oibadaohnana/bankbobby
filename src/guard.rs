@@ -19,8 +19,10 @@ use crate::player::{Controls, Me, Player, Reach, Shown, Terrain};
 use crate::render::{WorldMaterial, WorldMaterials, WorldPart, ghost_material, things_material};
 use crate::sight::{DARK, Sight, VIEW, smoothstep};
 use crate::sound::{Clip, Noise};
+use bevy::ecs::entity::MapEntities;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
@@ -77,16 +79,18 @@ fn suspicious(p: &Player, armed: bool) -> bool {
     armed || p.struck
 }
 
-#[derive(Component)]
+#[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Guard {
     pub body: Body,
     /// Tile centres to walk through, the next last.
+    #[serde(skip)]
     path: Vec<Vec2>,
     /// He sees `target`, the robber he is after.
     pub sees: bool,
     pub target: Option<Entity>,
     /// Robbers he saw do something suspicious: after them in any zone,
     /// until he loses the one he is after (has no `last_seen` left).
+    #[serde(skip)]
     wary: Vec<Entity>,
     /// Where the robber was and which way he was going when last known,
     /// until the guard gets there, and how long since he saw him.
@@ -161,7 +165,7 @@ pub struct Walkable {
 pub struct Order(pub bool);
 
 /// On a robber: a guard sees him.
-#[derive(Component, Default)]
+#[derive(Component, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Spotted(pub bool);
 
 /// A guard goes to see what he heard.
@@ -175,8 +179,16 @@ impl Plugin for GuardPlugin {
         let ready = resource_exists::<Terrain>.and_then(resource_exists::<Sight>);
         app.init_resource::<Order>()
             .init_resource::<Heard>()
-            .add_systems(FixedUpdate, walk.run_if(resource_exists::<Terrain>))
-            .add_systems(Update, (knock, detect).chain().run_if(ready.clone()));
+            .add_systems(
+                FixedUpdate,
+                walk.run_if(resource_exists::<Terrain>.and_then(crate::net::offline)),
+            )
+            .add_systems(
+                Update,
+                (knock, detect)
+                    .chain()
+                    .run_if(ready.clone().and_then(crate::net::offline)),
+            );
         if crate::render::drawn(app) {
             app.add_systems(
                 PreUpdate,
@@ -436,6 +448,12 @@ impl Walkable {
     }
 }
 
+impl MapEntities for Guard {
+    fn map_entities<M: EntityMapper>(&mut self, mapper: &mut M) {
+        self.target = self.target.map(|t| mapper.get_mapped(t));
+    }
+}
+
 impl Guard {
     fn new(at: Vec2) -> Self {
         Guard {
@@ -597,14 +615,14 @@ pub fn order(
     window: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform)>,
     walkable: Res<Walkable>,
-    me: Single<&Inventory, With<Me>>,
+    open: Res<crate::inventory_ui::Open>,
     mut armed: ResMut<Order>,
     mut guards: Query<&mut Guard>,
 ) {
     if keys.just_pressed(KeyCode::KeyT) {
         armed.0 = !armed.0;
     }
-    if !armed.0 || me.open || !mouse.just_pressed(MouseButton::Left) {
+    if !armed.0 || open.0 || !mouse.just_pressed(MouseButton::Left) {
         return;
     }
     // The click is the order's, not the crowbar's.

@@ -1,6 +1,6 @@
 // splitmix64: a map is a function of its seed alone, so the same seed is the same bank everywhere.
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Rng(u64);
 
 impl Rng {

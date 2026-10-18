@@ -1,5 +1,6 @@
 use crate::dev::Script;
-use crate::guard::Guard;
+use crate::guard::{Guard, Spotted};
+use crate::guns::Gunplay;
 use crate::inventory::{Inventory, Kind};
 use crate::movement::{
     Aabb, BODY_MARGIN, Body, MARCH_SPEED, STEP, Solids, Steer, TILE, approach, wrap_angle,
@@ -11,6 +12,8 @@ use crate::render::{
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use lightyear::prelude::Interpolated;
+use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
 /// What the bank's furniture and walls are to anyone on foot; rebuilt as
@@ -26,7 +29,8 @@ pub struct Terrain {
 
 /// A robber: on the root of his picture, with his `Controls`, `Inventory`,
 /// `Gunplay`, `Shown`, `Reach` and `Swing`.
-#[derive(Component)]
+#[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[require(Robber, Controls, Inventory, Gunplay, Spotted, Shown, Reach, Swing)]
 pub struct Player {
     pub body: Body,
     /// He knocked a guard out this frame.
@@ -70,6 +74,8 @@ pub struct Controls {
     pub act: bool,
     pub fire: bool,
     pub reload: bool,
+    /// A quick slot's key (0–3): what it binds goes into his hands, or away.
+    pub slot: Option<usize>,
 }
 
 /// Where he is drawn, between fixed steps, and how far into a crouch.
@@ -126,7 +132,7 @@ pub struct Swing(pub Option<f32>);
 
 const SWING_TIME: f32 = 0.35;
 
-#[derive(Component)]
+#[derive(Component, Default)]
 pub struct Robber;
 
 #[derive(Component, Clone, Copy)]
@@ -151,10 +157,27 @@ pub struct PlayerPlugin;
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Time::<Fixed>::from_seconds(STEP as f64))
-            .add_systems(FixedUpdate, step.run_if(resource_exists::<Terrain>));
+            .add_systems(FixedUpdate, step.run_if(resource_exists::<Terrain>))
+            .add_systems(Update, quick.run_if(crate::net::offline))
+            .add_systems(PostUpdate, settle);
         if crate::render::drawn(app) {
-            app.add_systems(PreUpdate, read_controls.after(crate::guard::order))
-                .add_systems(Update, (dress, show, animate, follow, zoom).chain());
+            app.add_systems(
+                PreUpdate,
+                read_controls
+                    .after(crate::guard::order)
+                    .after(crate::inventory_ui::input),
+            )
+            .add_systems(
+                Update,
+                (
+                    dress.run_if(resource_exists::<Terrain>),
+                    show,
+                    animate,
+                    follow,
+                    zoom,
+                )
+                    .chain(),
+            );
         }
     }
 }
@@ -163,21 +186,14 @@ pub fn spawn_robber(commands: &mut Commands, at: Vec2) -> Entity {
     commands
         .spawn((
             WorldPart,
-            Robber,
             Player {
                 body: Body::new(at, std::f32::consts::FRAC_PI_2),
                 struck: false,
             },
-            Controls::default(),
-            Inventory::default(),
-            crate::guns::Gunplay::default(),
-            crate::guard::Spotted::default(),
             Shown {
                 pos: at,
                 crouch: 0.0,
             },
-            Reach::default(),
-            Swing::default(),
         ))
         .id()
 }
@@ -330,12 +346,13 @@ fn picture(
     ));
 }
 
-fn read_controls(
+pub fn read_controls(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     script: Res<Script>,
     window: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform)>,
+    open: Res<crate::inventory_ui::Open>,
     me: Single<(&Shown, &Inventory, &mut Controls), With<Me>>,
 ) {
     let (shown, inventory, mut controls) = me.into_inner();
@@ -374,13 +391,13 @@ fn read_controls(
     // Only a flashlight in his hand shines; put away, it goes off.
     controls.torch &= inventory.holds(Kind::Flashlight);
     // The keys and the pointer are the inventory's while it is open.
-    let shut = !inventory.open;
+    let shut = !open.0;
     controls.act = shut && (keys.just_pressed(KeyCode::KeyE) || script.pressed("Use"));
     controls.fire = shut
         && (mouse.just_pressed(MouseButton::Left)
             || ["Fire", "Smash", "Throw"].iter().any(|s| script.pressed(s)));
     controls.reload = shut && (keys.just_pressed(KeyCode::KeyR) || script.pressed("Reload"));
-    if inventory.open {
+    if open.0 {
         return;
     }
     if let Some(aim) = script.aim {
@@ -401,7 +418,11 @@ fn read_controls(
     }
 }
 
-fn step(terrain: Res<Terrain>, mut robbers: Query<(&mut Player, &mut Controls)>) {
+/// Robbers stepped here: not those a client only shows as the server sends them.
+pub fn step(
+    terrain: Res<Terrain>,
+    mut robbers: Query<(&mut Player, &mut Controls), Without<Interpolated>>,
+) {
     for (mut player, mut controls) in &mut robbers {
         let thick = player.hideout(&terrain).is_some();
         player.body.set_steer(Steer {
@@ -416,6 +437,22 @@ fn step(terrain: Res<Terrain>, mut robbers: Query<(&mut Player, &mut Controls)>)
             player.body.start_roll();
         }
         player.body.update(STEP, &terrain.solids);
+    }
+}
+
+/// A quick slot's key takes its item into his hands or puts it away.
+fn quick(mut robbers: Query<(&Controls, &mut Inventory)>) {
+    for (controls, mut inventory) in &mut robbers {
+        if let Some(i) = controls.slot {
+            inventory.quick(i);
+        }
+    }
+}
+
+/// This frame's presses have been acted on, or not at all.
+fn settle(mut robbers: Query<&mut Controls>) {
+    for mut c in &mut robbers {
+        (c.act, c.fire, c.reload, c.slot) = (false, false, false, None);
     }
 }
 

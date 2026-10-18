@@ -53,7 +53,7 @@ impl Plugin for ThrowPlugin {
             Update,
             (throw, fly, pick_up, collect.after(crate::guard::knock))
                 .chain()
-                .run_if(resource_exists::<Terrain>),
+                .run_if(resource_exists::<Terrain>.and_then(crate::net::offline)),
         );
         if crate::render::drawn(app) {
             app.add_systems(Startup, spawn).add_systems(
@@ -90,11 +90,12 @@ fn spawn(
 /// Coins in hand, the ring round him and the spot under the pointer.
 fn aim(
     me: Single<(&Inventory, &Player, &Controls, &Shown), With<Me>>,
+    open: Res<crate::inventory_ui::Open>,
     terrain: Res<Terrain>,
     mut marks: Query<(&Aim, &mut Transform, &mut Visibility)>,
 ) {
     let (inventory, player, controls, shown) = *me;
-    let on = !inventory.open && inventory.holds(Kind::Coin);
+    let on = !open.0 && inventory.holds(Kind::Coin);
     let b = &player.body;
     let spot = controls.pointer.map(|p| {
         landing(

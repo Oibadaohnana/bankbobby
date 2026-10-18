@@ -13,6 +13,7 @@ use crate::render::{WorldMaterials, WorldPart, things_material};
 use crate::sight::Sight;
 use crate::sound::{Clip, Noise};
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::f32::consts::FRAC_PI_2;
 
 /// A hand-opened door: someone this close to the doorway's line, in front of it.
@@ -24,16 +25,15 @@ const CLOSING: f32 = 0.4;
 /// How far off a guard hears the robber at a door, in tiles (crouched, not at all).
 const LOUD: f32 = 4.0;
 
-#[derive(Component)]
+#[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Leaf {
     door: Door,
     tile: usize,
     open: f32,
-    /// How open it is drawn.
-    shown: f32,
     /// Which way across the wall it swings, picked as it starts to open.
     side: f32,
     /// Opened by this robber, whose arm goes out to it.
+    #[serde(skip)]
     robber: Option<Entity>,
 }
 
@@ -61,11 +61,20 @@ impl DoorGrid {
     }
 }
 
+/// How open a leaf is drawn: as the robber last saw it.
+#[derive(Component, Default)]
+struct Drawn(f32);
+
 pub struct DoorsPlugin;
 
 impl Plugin for DoorsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, swing.run_if(resource_exists::<DoorGrid>));
+        app.add_systems(
+            Update,
+            (swing.run_if(crate::net::offline), shut)
+                .chain()
+                .run_if(resource_exists::<DoorGrid>),
+        );
         if crate::render::drawn(app) {
             app.add_systems(
                 Update,
@@ -83,7 +92,6 @@ pub fn spawn_doors(commands: &mut Commands, map: &Map) {
                 door,
                 tile: map.idx(door.x, door.y),
                 open: 0.0,
-                shown: 0.0,
                 side: 1.0,
                 robber: None,
             },
@@ -100,6 +108,7 @@ fn dress(
     for (e, leaf) in &leaves {
         let d = leaf.door;
         commands.entity(e).insert((
+            Drawn::default(),
             Mesh2d(meshes.add(paint::door_leaf(d.kind))),
             MeshMaterial2d(things_material(&world_materials)),
             Transform::from_translation(d.hinge.extend(5.0))
@@ -119,7 +128,6 @@ fn swing(
     time: Res<Time>,
     guards: Query<&Guard>,
     mut robbers: Query<(Entity, &Player, &mut Reach)>,
-    mut grid: ResMut<DoorGrid>,
     mut leaves: Query<&mut Leaf>,
     mut noises: MessageWriter<Noise>,
 ) {
@@ -182,9 +190,13 @@ fn swing(
             None => (0.0, CLOSING),
         };
         leaf.open += (goal - was).clamp(-dt / rate, dt / rate);
-        if leaf.open != was {
-            grid.0[leaf.tile * 4] = ((1.0 - leaf.open) * 255.0) as u8;
-        }
+    }
+}
+
+/// How shut each door is, for sight, hearing and shots.
+fn shut(leaves: Query<&Leaf, Changed<Leaf>>, mut grid: ResMut<DoorGrid>) {
+    for leaf in &leaves {
+        grid.0[leaf.tile * 4] = ((1.0 - leaf.open) * 255.0) as u8;
     }
 }
 
@@ -193,13 +205,13 @@ fn show(
     me: Single<(&Player, &Controls), With<Me>>,
     sight: Res<Sight>,
     grid: Res<DoorGrid>,
-    mut leaves: Query<(&mut Leaf, &mut Transform)>,
+    mut leaves: Query<(&Leaf, &mut Drawn, &mut Transform)>,
 ) {
     let (player, controls) = *me;
     let doors = &grid.0[..];
     let b = &player.body;
-    for (mut leaf, mut t) in &mut leaves {
-        if leaf.shown == leaf.open {
+    for (leaf, mut drawn, mut t) in &mut leaves {
+        if drawn.0 == leaf.open {
             continue;
         }
         let d = leaf.door;
@@ -208,8 +220,8 @@ fn show(
         if sight.seen(b.pos, at, reach, b.is_crouching(), doors) < 0.1 {
             continue;
         }
-        leaf.shown = leaf.open;
-        let s = leaf.shown;
+        drawn.0 = leaf.open;
+        let s = drawn.0;
         let a = s * s * (3.0 - 2.0 * s) * FRAC_PI_2;
         let dir = d.along * a.cos() + d.across * leaf.side * a.sin();
         t.rotation = Quat::from_rotation_z(dir.to_angle());

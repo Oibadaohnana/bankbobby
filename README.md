@@ -171,8 +171,13 @@ each system wants:
 Only ALSA is linked; the window system and Vulkan are opened at run time, so
 a build that starts but shows no window is missing a Vulkan driver.
 
-`bankbobbery --server` runs the bank with no window, as the multiplayer
-server will (`BB_SEED` picks the bank). Nobody can join it yet.
+**Together.** `bankbobbery --connect` joins the bank on
+`wss://bank.buggly.de`; `--connect ws://host:port` joins another. Each
+player gets a robber at the bank's door; the server runs the guards, and
+your own steps are shown at once and corrected if the server disagrees.
+`bankbobbery --server` runs a bank to join (`BB_SEED` picks it, `HOST` and
+`PORT` where it listens, 127.0.0.1:8791 by default). Coins and the
+inventory screen's drags are not shared yet, and F5 does nothing online.
 
 Inside the game: **Tab** opens the inventory, **1-4** are the quick slots,
 **E** knocks out a guard you are right behind, **Z** tints the floors by zone,

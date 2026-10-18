@@ -7,6 +7,7 @@ mod inventory;
 mod inventory_ui;
 mod map;
 mod movement;
+mod net;
 mod paint;
 mod player;
 mod prompt;
@@ -32,7 +33,7 @@ use crate::player::{Me, Player, PlayerPlugin, Terrain, spawn_robber};
 use crate::render::{Lamps, RenderPlugin, WorldMaterial, WorldMaterials, WorldPart};
 
 #[derive(Resource)]
-struct NewMap(Option<u64>);
+pub struct NewMap(pub Option<u64>);
 
 #[derive(Resource)]
 struct Current {
@@ -49,42 +50,53 @@ fn main() {
     let seed = dev::env("BB_SEED")
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(clock_seed);
-    if std::env::args().any(|a| a == "--server") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--server") {
         return serve(seed);
     }
+    // `--connect` alone joins the bank at bank.buggly.de.
+    let url = args.iter().position(|a| a == "--connect").map(|i| {
+        args.get(i + 1)
+            .filter(|u| !u.starts_with("--"))
+            .map_or(net::DEFAULT_URL.to_string(), |u| u.clone())
+    });
     let (w, h) = dev::window_size();
     let smoke = dev::smoke_frames().is_some();
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Bank Bobbery".into(),
-                resolution: WindowResolution::new(w, h),
-                present_mode: if smoke {
-                    PresentMode::AutoNoVsync
-                } else {
-                    PresentMode::AutoVsync
-                },
-                ..default()
-            }),
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(Window {
+            title: "Bank Bobbery".into(),
+            resolution: WindowResolution::new(w, h),
+            present_mode: if smoke {
+                PresentMode::AutoNoVsync
+            } else {
+                PresentMode::AutoVsync
+            },
             ..default()
-        }))
-        .add_plugins(FrameTimeDiagnosticsPlugin::default())
-        .add_plugins(game())
-        .add_plugins((
-            RenderPlugin,
-            hearing::HearingPlugin,
-            inventory_ui::InventoryUiPlugin,
-            prompt::PromptPlugin,
-            zones::ZonesPlugin,
-            dev::DevPlugin,
-        ))
-        .insert_resource(ClearColor(Color::srgb(0.01, 0.012, 0.02)))
-        .insert_resource(NewMap(Some(seed)))
-        .init_resource::<WorldMaterials>()
-        .init_resource::<Lamps>()
-        .add_systems(Startup, setup)
-        .add_systems(Update, (keys, build_map, hud).chain())
-        .run();
+        }),
+        ..default()
+    }))
+    .add_plugins(FrameTimeDiagnosticsPlugin::default())
+    .add_plugins(game())
+    .add_plugins((
+        RenderPlugin,
+        hearing::HearingPlugin,
+        inventory_ui::InventoryUiPlugin,
+        prompt::PromptPlugin,
+        zones::ZonesPlugin,
+        dev::DevPlugin,
+    ))
+    .insert_resource(ClearColor(Color::srgb(0.01, 0.012, 0.02)))
+    .insert_resource(NewMap(None))
+    .init_resource::<WorldMaterials>()
+    .init_resource::<Lamps>()
+    .add_systems(Startup, setup)
+    .add_systems(Update, (keys, build_map, hud).chain());
+    match url {
+        Some(url) => app.add_plugins(net::ClientPlugin { url }),
+        None => app.insert_resource(NewMap(Some(seed))),
+    };
+    app.run();
 }
 
 fn clock_seed() -> u64 {
@@ -135,8 +147,9 @@ fn keys(
     current: Option<Res<Current>>,
     mut new_map: ResMut<NewMap>,
     mut window: Query<&mut Window>,
+    online: Option<Res<net::Online>>,
 ) {
-    if input.just_pressed(KeyCode::F5) {
+    if input.just_pressed(KeyCode::F5) && online.is_none() {
         let next = current.map_or(1, |c| {
             c.seed
                 .wrapping_mul(6364136223846793005)
@@ -157,13 +170,21 @@ fn keys(
 
 /// What the game itself needs of a bank, the server's as much as anyone's:
 /// the doors, the guard, and what sight, walking and hearing go by.
-fn open_bank(commands: &mut Commands, old: &Query<Entity, With<WorldPart>>, seed: u64) -> map::Map {
+/// The doors and the guard only where the game is run, not on a client.
+fn open_bank(
+    commands: &mut Commands,
+    old: &Query<Entity, With<WorldPart>>,
+    seed: u64,
+    run: bool,
+) -> map::Map {
     for e in old {
         commands.entity(e).despawn();
     }
     let map = map::generate(seed);
-    doors::spawn_doors(commands, &map);
-    guard::spawn_guard(commands, &map);
+    if run {
+        doors::spawn_doors(commands, &map);
+        guard::spawn_guard(commands, &map);
+    }
     commands.insert_resource(sight::Sight::new(&map));
     commands.insert_resource(doors::DoorGrid::new(&map));
     commands.insert_resource(Terrain {
@@ -202,11 +223,12 @@ fn build_map(
     mut materials: ResMut<Assets<WorldMaterial>>,
     mut world_materials: ResMut<WorldMaterials>,
     mut lamps: ResMut<Lamps>,
+    online: Option<Res<net::Online>>,
 ) {
     let Some(seed) = new_map.0.take() else {
         return;
     };
-    let map = open_bank(&mut commands, &old, seed);
+    let map = open_bank(&mut commands, &old, seed, online.is_none());
     render::spawn_map(
         &mut commands,
         &map,
@@ -216,9 +238,11 @@ fn build_map(
         &mut world_materials,
         &mut lamps,
     );
-    let spawn = dev::tile("BB_SPAWN").unwrap_or(map.spawn);
-    let me = spawn_robber(&mut commands, spawn);
-    commands.entity(me).insert(Me);
+    if online.is_none() {
+        let spawn = dev::tile("BB_SPAWN").unwrap_or(map.spawn);
+        let me = spawn_robber(&mut commands, spawn);
+        commands.entity(me).insert(Me);
+    }
     commands.insert_resource(Current {
         seed,
         rooms: map.rooms.len(),
@@ -236,8 +260,10 @@ fn serve(seed: u64) {
                 1.0 / 60.0,
             ))),
             bevy::log::LogPlugin::default(),
+            bevy::state::app::StatesPlugin,
         ))
         .add_plugins(game())
+        .add_plugins(net::ServerPlugin)
         .insert_resource(NewMap(Some(seed)))
         .add_systems(Update, (serve_bank, report).chain())
         .run();
@@ -249,7 +275,8 @@ fn serve_bank(
     old: Query<Entity, With<WorldPart>>,
 ) {
     if let Some(seed) = new_map.0.take() {
-        let map = open_bank(&mut commands, &old, seed);
+        let map = open_bank(&mut commands, &old, seed, true);
+        net::share_bank(&mut commands, seed);
         commands.insert_resource(smash::Bank(map));
     }
 }

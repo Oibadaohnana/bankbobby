@@ -24,9 +24,17 @@ pub struct SmashPlugin;
 
 impl Plugin for SmashPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, smash.run_if(resource_exists::<Bank>));
+        app.add_systems(
+            Update,
+            smash.run_if(resource_exists::<Bank>.and_then(crate::net::offline)),
+        );
         if crate::render::drawn(app) {
-            app.add_systems(Update, redraw.after(smash).run_if(resource_changed::<Bank>));
+            app.add_systems(
+                Update,
+                redraw
+                    .after(smash)
+                    .run_if(resource_exists_and_changed::<Bank>),
+            );
         }
     }
 }
@@ -69,10 +77,15 @@ fn smash(
             at: tile_centre(x, y),
             loud: LOUD,
         });
-        terrain.solids = Solids::new(map.bounds(), map.solids());
-        commands.insert_resource(Walkable::new(map));
-        commands.insert_resource(Sight::new(map));
+        rebuild(map, &mut terrain, &mut commands);
     }
+}
+
+/// What a broken window changes: walking, sight and the guard's paths.
+pub fn rebuild(map: &Map, terrain: &mut Terrain, commands: &mut Commands) {
+    terrain.solids = Solids::new(map.bounds(), map.solids());
+    commands.insert_resource(Walkable::new(map));
+    commands.insert_resource(Sight::new(map));
 }
 
 /// The tiles texture follows the bank.

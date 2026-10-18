@@ -16,6 +16,7 @@ use crate::rng::Rng;
 use crate::sight::Sight;
 use crate::sound::{Clip, Noise};
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 
 const MAG: u32 = 8;
 const RELOAD: f32 = 1.4;
@@ -32,7 +33,7 @@ const GUARD_SPREAD: f32 = 0.12;
 const HEALTH: u32 = 3;
 
 /// A robber's health and his pistol's state.
-#[derive(Component)]
+#[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Gunplay {
     pub health: u32,
     /// Seconds of a reload left (0: none), till the next shot, since the last.
@@ -42,14 +43,19 @@ pub struct Gunplay {
     hurt: f32,
     /// His pistol is out.
     drawn: bool,
+    #[serde(skip, default = "spread")]
     rng: Rng,
 }
 
 /// A shot, from the muzzle to where it stopped: drawn as a streak.
-#[derive(Message, Clone, Copy)]
+#[derive(Message, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Shot {
     from: Vec2,
     to: Vec2,
+}
+
+fn spread() -> Rng {
+    Rng::new(7)
 }
 
 impl Default for Gunplay {
@@ -93,7 +99,7 @@ impl Plugin for GunsPlugin {
             Update,
             (holster, trigger, guard_guns.after(crate::guard::detect))
                 .chain()
-                .run_if(resource_exists::<Sight>),
+                .run_if(resource_exists::<Sight>.and_then(crate::net::offline)),
         );
         if crate::render::drawn(app) {
             app.add_systems(Startup, spawn)
@@ -373,10 +379,11 @@ fn fade(
 /// On the pointer while the pistol is in hand: light within its reach, grey past it.
 fn reticle(
     me: Single<(&Inventory, &Controls, &Player), With<Me>>,
+    open: Res<crate::inventory_ui::Open>,
     mut marks: Query<(&Reticle, &mut Transform, &mut Visibility)>,
 ) {
     let (inventory, controls, player) = *me;
-    let on = !inventory.open && inventory.holds(Kind::Pistol);
+    let on = !open.0 && inventory.holds(Kind::Pistol);
     let b = &player.body;
     for (mark, mut t, mut vis) in &mut marks {
         let at = controls

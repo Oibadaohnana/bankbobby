@@ -4,8 +4,9 @@
 
 use bevy::math::{IVec2, ivec2};
 use bevy::prelude::Component;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Kind {
     Crowbar,
     Flashlight,
@@ -48,14 +49,14 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum At {
     Hands,
     /// The top-left cell it covers.
     Grid(IVec2),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub kind: Kind,
     pub turned: bool,
@@ -78,12 +79,11 @@ impl Item {
 /// The inventory's cells, across and down.
 pub const GRID: IVec2 = ivec2(8, 5);
 
-#[derive(Component)]
+#[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Inventory {
     pub items: Vec<Item>,
     /// Item indices bound to keys 1–4.
     pub quick: [Option<usize>; 4],
-    pub open: bool,
 }
 
 impl Default for Inventory {
@@ -113,7 +113,6 @@ impl Default for Inventory {
                 },
             ],
             quick: [Some(1), Some(0), Some(4), Some(3)],
-            open: false,
         }
     }
 }

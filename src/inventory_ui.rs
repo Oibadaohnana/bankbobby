@@ -8,7 +8,7 @@ use crate::dev::Script;
 use crate::guard::Guard;
 use crate::inventory::{At, GRID, Inventory, Item, Kind, size_of};
 use crate::paint::{self, Frame, Hex, Painter, hex};
-use crate::player::{Me, Player};
+use crate::player::{Controls, Me, Player};
 use bevy::input::InputSystems;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -28,18 +28,23 @@ struct Words;
 /// The item being dragged (one of his, or from the pockets if `near`),
 /// which way it lies, and where on it the pointer took it.
 #[derive(Resource, Default)]
-struct Drag {
+pub struct Drag {
     id: Option<usize>,
     near: bool,
     turned: bool,
     grab: Vec2,
 }
 
+/// The inventory screen is open: the keys and the pointer are its.
+#[derive(Resource, Default)]
+pub struct Open(pub bool);
+
 pub struct InventoryUiPlugin;
 
 impl Plugin for InventoryUiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Drag>()
+            .init_resource::<Open>()
             .add_systems(PostStartup, spawn)
             .add_systems(PreUpdate, input.after(InputSystems))
             .add_systems(Update, draw);
@@ -184,21 +189,22 @@ fn spawn(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn input(
+pub fn input(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     script: Res<Script>,
     window: Query<&Window, With<PrimaryWindow>>,
-    me: Single<(&Player, &mut Inventory), With<Me>>,
+    me: Single<(&Player, &mut Inventory, &mut Controls), With<Me>>,
     mut guards: Query<(Entity, &mut Guard)>,
     mut drag: ResMut<Drag>,
+    mut open: ResMut<Open>,
 ) {
-    let (player, mut inv) = me.into_inner();
+    let (player, mut inv, mut controls) = me.into_inner();
     if keys.just_pressed(KeyCode::Tab) || script.pressed("Inventory") {
-        inv.open = !inv.open;
+        open.0 = !open.0;
     }
     if keys.just_pressed(KeyCode::Escape) {
-        inv.open = false;
+        open.0 = false;
     }
     let digits = [
         KeyCode::Digit1,
@@ -208,10 +214,10 @@ fn input(
     ];
     for (i, key) in digits.into_iter().enumerate() {
         if keys.just_pressed(key) || script.pressed(&format!("Slot{}", i + 1)) {
-            inv.quick(i);
+            controls.slot = Some(i);
         }
     }
-    if !inv.open {
+    if !open.0 {
         drag.id = None;
         return;
     }
@@ -351,6 +357,7 @@ fn draw(
     mut commands: Commands,
     me: Single<(&Player, &Inventory), With<Me>>,
     drag: Res<Drag>,
+    open: Res<Open>,
     guards: Query<(Entity, &Guard)>,
     window: Query<&Window, With<PrimaryWindow>>,
     projection: Query<&Projection, With<Camera2d>>,
@@ -385,7 +392,7 @@ fn draw(
     let mut g = Painter::default();
     let mut text: Vec<(Vec2, String, f32, Hex)> = Vec::new();
 
-    if inv.open {
+    if open.0 {
         g.rect(Vec2::ZERO, win * 0.5, 0.0, hex(0x000000).alpha(0.62));
         let mut panel = |g: &mut Painter, title: String, r: Rect| {
             let head = Rect::new(r.min.x - 6.0, r.max.y, r.max.x + 6.0, r.max.y + HEAD);
