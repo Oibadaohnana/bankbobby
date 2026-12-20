@@ -1,30 +1,37 @@
 //! Playing together over WebSockets: `--server` runs the bank and the
 //! guards; `--connect <url>` joins one (behind nginx at
 //! `wss://bank.buggly.de`, so the server itself listens unencrypted on
-//! loopback). A client steps only its own robber, ahead of the server, and
-//! is rolled back where the server disagrees; everything else (guards,
-//! doors, the other robbers, noises, shots) is shown as the server sends it.
+//! loopback). The server's game is the only one: a client steps only its own
+//! robber, ahead of the server, and is rolled back where the server
+//! disagrees; it asks for everything else (presses, changes to his things)
+//! and shows what the server sends (guards, doors, coins, the other robbers,
+//! noises, shots).
 
 use crate::doors::Leaf;
 use crate::guard::{Guard, Spotted};
 use crate::guns::{Gunplay, Shot};
-use crate::inventory::Inventory;
-use crate::map::{Wall, deco};
+use crate::inventory::{Inventory, Kind, Op};
+use crate::map::deco;
 use crate::movement::{Body, STEP};
-use crate::player::{Controls, Me, Player, Terrain, spawn_robber};
+use crate::player::{Controls, Gestures, Ops, Player, spawn_robber};
 use crate::smash::Bank;
 use crate::sound::Noise;
+use crate::throw::Coin;
 use bevy::ecs::entity::MapEntities;
 use bevy::prelude::*;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::time::Duration;
-use lightyear::prelude::client::*;
 use lightyear::prelude::input::native::*;
 use lightyear::prelude::server::*;
 use lightyear::prelude::*;
-use lightyear::websocket::client::WebSocketTarget;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "client")]
+pub mod client;
+
+/// Bump when what crosses the line changes, or how a robber is stepped:
+/// the server only lets in a client of its own protocol.
+pub const PROTOCOL: u32 = 2;
 pub const PORT: u16 = 8791;
 pub const DEFAULT_URL: &str = "wss://bank.buggly.de";
 /// How often the server sends what changed.
@@ -45,7 +52,18 @@ pub struct BankState {
     pub smashed: Vec<(i32, i32)>,
 }
 
-/// One tick of what a robber's player does: `Controls` as they travel.
+/// A client's first word: the protocol it speaks.
+#[derive(Message, Clone, Debug, Serialize, Deserialize)]
+pub struct Hello(pub u32);
+
+/// The server's answer: the protocol it speaks. A robber follows only if
+/// the two are the same.
+#[derive(Message, Clone, Debug, Serialize, Deserialize)]
+pub struct Welcome(pub u32);
+
+/// One tick of what a robber's player does. Presses are counts, not flags:
+/// a tick the server never got is filled with the last one it did, and a
+/// count repeated presses nothing twice, while one gone up late still lands.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Reflect)]
 pub struct Input {
     walk: Option<f32>,
@@ -54,18 +72,26 @@ pub struct Input {
     crouch: bool,
     torch: bool,
     pointer: Option<Vec2>,
-    roll: bool,
-    act: bool,
-    fire: bool,
-    reload: bool,
-    slot: Option<u8>,
+    roll: u8,
+    act: u8,
+    fire: u8,
+    reload: u8,
+    /// Quick-slot presses, and the last one's key.
+    slot: u8,
+    key: u8,
 }
 
 impl MapEntities for Input {
     fn map_entities<M: EntityMapper>(&mut self, _: &mut M) {}
 }
 
+/// The last `Input` a robber's presses were taken from.
+#[derive(Component, Default)]
+pub struct Taken(Input);
+
+struct Handshake;
 struct Events;
+struct Orders;
 
 fn tick() -> Duration {
     Duration::from_secs_f32(STEP)
@@ -76,10 +102,24 @@ struct ProtocolPlugin;
 
 impl Plugin for ProtocolPlugin {
     fn build(&self, app: &mut App) {
+        let reliable = || ChannelSettings {
+            mode: ChannelMode::OrderedReliable(ReliableSettings::default()),
+            ..default()
+        };
+        // First, so that any two protocols still understand each other this far.
+        app.add_channel::<Handshake>(reliable())
+            .add_direction(NetworkDirection::Bidirectional);
+        app.register_message::<Hello>()
+            .add_direction(NetworkDirection::ClientToServer);
+        app.register_message::<Welcome>()
+            .add_direction(NetworkDirection::ServerToClient);
         app.add_plugins(InputPlugin::<Input>::default());
         app.component::<Player>()
             .replicate()
             .predict()
+            // A body stepped on both ends with the same input lands on the
+            // same spot, but sin and atan2 may round otherwise between builds.
+            .with_rollback_condition(|a, b| a.rolls != b.rolls || a.body.strays(&b.body))
             .add_interpolation_with(|a, mut b, t| {
                 b.body = lerp_body(&a.body, b.body, t);
                 b
@@ -93,18 +133,34 @@ impl Plugin for ProtocolPlugin {
         app.component::<Inventory>().replicate();
         app.component::<Gunplay>().replicate();
         app.component::<Spotted>().replicate();
+        app.component::<Gestures>().replicate();
         app.component::<Leaf>().replicate();
+        app.component::<Coin>().replicate();
         app.component::<BankState>().replicate();
-        app.add_channel::<Events>(ChannelSettings {
-            mode: ChannelMode::OrderedReliable(ReliableSettings::default()),
-            ..default()
-        })
-        .add_direction(NetworkDirection::ServerToClient);
+        app.add_channel::<Events>(reliable())
+            .add_direction(NetworkDirection::ServerToClient);
+        app.add_channel::<Orders>(reliable())
+            .add_direction(NetworkDirection::ClientToServer);
         app.register_message::<Noise>()
             .add_direction(NetworkDirection::ServerToClient);
         app.register_message::<Shot>()
             .add_direction(NetworkDirection::ServerToClient);
+        app.register_message::<Op>()
+            .add_direction(NetworkDirection::ClientToServer);
         app.add_systems(FixedUpdate, take_input.before(crate::player::step));
+        if let Some(ms) = crate::dev::env("BB_LAG").and_then(|v| v.parse().ok()) {
+            let late = Duration::from_millis(ms);
+            app.add_observer(move |link: On<Add, Link>, mut links: Query<&mut Link>| {
+                if let Ok(mut link) = links.get_mut(link.entity) {
+                    link.recv.conditioner = Some(RecvLinkConditioner::new(
+                        LinkConditionerConfig::default()
+                            .with_incoming_latency(late)
+                            .with_incoming_jitter(late / 4)
+                            .with_simple_gilbert_loss(0.01, 2.0),
+                    ));
+                }
+            });
+        }
     }
 }
 
@@ -118,17 +174,21 @@ fn lerp_body(a: &Body, mut b: Body, t: f32) -> Body {
     b
 }
 
-/// A tick's input becomes the robber's controls, wherever he is stepped.
-fn take_input(mut robbers: Query<(&ActionState<Input>, &mut Controls)>) {
-    for (input, mut c) in &mut robbers {
-        let i = &input.0;
+/// A tick's input becomes the robber's controls, wherever he is stepped: a
+/// count gone up is a press, and only a flashlight in hand shines.
+fn take_input(mut robbers: Query<(&ActionState<Input>, &Inventory, &mut Controls, &mut Taken)>) {
+    for (input, inventory, mut c, mut taken) in &mut robbers {
+        let (i, was) = (&input.0, &taken.0);
         (c.walk, c.aim, c.sprint, c.crouch) = (i.walk, i.aim, i.sprint, i.crouch);
-        (c.torch, c.pointer) = (i.torch, i.pointer);
-        c.roll |= i.roll;
-        c.act |= i.act;
-        c.fire |= i.fire;
-        c.reload |= i.reload;
-        c.slot = c.slot.or(i.slot.map(usize::from));
+        (c.pointer, c.roll) = (i.pointer, i.roll);
+        c.torch = i.torch && inventory.holds(Kind::Flashlight);
+        c.act |= i.act != was.act;
+        c.fire |= i.fire != was.fire;
+        c.reload |= i.reload != was.reload;
+        if i.slot != was.slot {
+            c.slot = Some(usize::from(i.key) % 4);
+        }
+        taken.0 = i.clone();
     }
 }
 
@@ -142,15 +202,21 @@ impl Plugin for ServerPlugin {
         })
         .add_plugins(ProtocolPlugin)
         .insert_resource(ReplicationMetadata::new(SEND))
+        .init_resource::<Visited>()
         .add_systems(Startup, listen)
         .add_systems(
             Update,
-            (smashed.run_if(resource_exists_and_changed::<Bank>), relay),
+            (
+                // Before a newcomer's robber is spawned, not after.
+                (reopen, greet).chain(),
+                orders,
+                smashed.run_if(resource_exists_and_changed::<Bank>),
+                relay,
+            ),
         )
-        .add_observer(linked)
-        .add_observer(joined)
-        .add_observer(share_guard)
-        .add_observer(share_leaf);
+        .add_observer(share::<Guard>(true))
+        .add_observer(share::<Leaf>(false))
+        .add_observer(share::<Coin>(false));
     }
 }
 
@@ -177,54 +243,91 @@ fn listen(mut commands: Commands) {
         ))
         .id();
     commands.trigger(Start { entity: server });
-    info!("listening on ws://{addr}");
+    info!("protocol {PROTOCOL}, listening on ws://{addr}");
 }
 
-fn linked(trigger: On<Add, LinkOf>, mut commands: Commands) {
-    commands.entity(trigger.entity).insert(ReplicationSender);
+/// What the server spawns of `C` goes to everyone, smoothed between its
+/// states if `smooth`.
+fn share<C: Component>(smooth: bool) -> impl Fn(On<Add, C>, Commands) + Send + Sync + 'static {
+    move |trigger, mut commands| {
+        let mut e = commands.entity(trigger.entity);
+        e.insert(Replicate::to_clients(NetworkTarget::All));
+        if smooth {
+            e.insert(InterpolationTarget::to_clients(NetworkTarget::All));
+        }
+    }
 }
 
-/// A player in: a robber of his own at the bank's door.
-fn joined(
-    trigger: On<Add, Connected>,
-    links: Query<&RemoteId, With<ClientOf>>,
+/// Somebody has played this bank since it opened.
+#[derive(Resource, Default)]
+struct Visited(bool);
+
+/// A client says which protocol it speaks; of the same, the game is sent to
+/// him from now on, and he gets a robber of his own at the bank's door.
+#[allow(clippy::type_complexity)]
+fn greet(
+    mut links: Query<
+        (
+            Entity,
+            &RemoteId,
+            &mut MessageReceiver<Hello>,
+            &mut MessageSender<Welcome>,
+        ),
+        With<ClientOf>,
+    >,
+    robbers: Query<&ControlledBy, With<Player>>,
     bank: Option<Res<Bank>>,
+    mut visited: ResMut<Visited>,
     mut commands: Commands,
 ) {
-    let (Ok(id), Some(bank)) = (links.get(trigger.entity), bank) else {
+    let Some(bank) = bank else {
         return;
     };
-    let robber = spawn_robber(&mut commands, bank.0.spawn);
-    commands.entity(robber).insert((
-        Replicate::to_clients(NetworkTarget::All),
-        PredictionTarget::to_clients(NetworkTarget::Single(id.0)),
-        InterpolationTarget::to_clients(NetworkTarget::AllExceptSingle(id.0)),
-        ControlledBy {
-            owner: trigger.entity,
-            lifetime: Lifetime::SessionBased,
-        },
-    ));
-    info!("{:?} joined", id.0);
+    for (link, id, mut hello, mut welcome) in &mut links {
+        for Hello(theirs) in hello.receive() {
+            welcome.send::<Handshake>(Welcome(PROTOCOL));
+            if theirs != PROTOCOL {
+                info!("{:?} speaks protocol {theirs}, not {PROTOCOL}", id.0);
+                continue;
+            }
+            if robbers.iter().any(|c| c.owner == link) {
+                continue;
+            }
+            commands.entity(link).insert(ReplicationSender);
+            let robber = spawn_robber(&mut commands, bank.0.spawn);
+            commands.entity(robber).insert((
+                Taken::default(),
+                Replicate::to_clients(NetworkTarget::All),
+                PredictionTarget::to_clients(NetworkTarget::Single(id.0)),
+                InterpolationTarget::to_clients(NetworkTarget::AllExceptSingle(id.0)),
+                ControlledBy {
+                    owner: link,
+                    lifetime: Lifetime::SessionBased,
+                },
+            ));
+            visited.0 = true;
+            info!("{:?} joined", id.0);
+        }
+    }
 }
 
-/// Guards go to everyone, smoothed between the server's states.
-fn share_guard(trigger: On<Add, Guard>, mut commands: Commands) {
-    commands.entity(trigger.entity).insert((
-        Replicate::to_clients(NetworkTarget::All),
-        InterpolationTarget::to_clients(NetworkTarget::All),
-    ));
-}
-
-fn share_leaf(trigger: On<Add, Leaf>, mut commands: Commands) {
-    commands
-        .entity(trigger.entity)
-        .insert(Replicate::to_clients(NetworkTarget::All));
+/// Changes a player asks of his things go to his robber, to be made there.
+fn orders(
+    mut links: Query<(Entity, &mut MessageReceiver<Op>), With<ClientOf>>,
+    mut robbers: Query<(&ControlledBy, &mut Ops)>,
+) {
+    for (link, mut ops) in &mut links {
+        let asked: Vec<Op> = ops.receive().collect();
+        if let Some((_, mut theirs)) = robbers.iter_mut().find(|(c, _)| c.owner == link) {
+            theirs.0.extend(asked);
+        }
+    }
 }
 
 /// The bank's state for everyone, spawned with the bank.
 pub fn share_bank(commands: &mut Commands, seed: u64) {
     commands.spawn((
-        crate::render::WorldPart,
+        crate::WorldPart,
         BankState {
             seed,
             smashed: Vec::new(),
@@ -261,140 +364,15 @@ fn relay(
     }
 }
 
-/// `--connect <url>`.
-pub struct ClientPlugin {
-    pub url: String,
-}
-
-impl Plugin for ClientPlugin {
-    fn build(&self, app: &mut App) {
-        let url = self.url.clone();
-        app.add_plugins(ClientPlugins {
-            tick_duration: tick(),
-        })
-        .add_plugins(ProtocolPlugin)
-        .insert_resource(Online)
-        .init_resource::<Pending>()
-        .add_systems(Startup, move |mut commands: Commands| {
-            connect(&mut commands, &url)
-        })
-        .add_systems(PreUpdate, pend.after(crate::player::read_controls))
-        .add_systems(
-            FixedPreUpdate,
-            buffer.in_set(lightyear::prelude::client::input::InputSystems::WriteClientInputs),
-        )
-        .add_systems(Update, (arrive, hear))
-        .add_observer(mine);
-    }
-}
-
-fn connect(commands: &mut Commands, url: &str) {
-    let config = if url.starts_with("wss:") {
-        ClientConfig::builder().with_native_certs()
-    } else {
-        ClientConfig::builder().with_no_encryption()
-    };
-    commands.insert_resource(PredictionManager::default());
-    let client = commands
-        .spawn((
-            Name::new("Client"),
-            Client,
-            RawClient,
-            LocalAddr(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)),
-            ReplicationReceiver,
-            WebSocketClientIo {
-                config,
-                target: WebSocketTarget::Url(url.to_string()),
-            },
-        ))
-        .id();
-    commands.trigger(Connect { entity: client });
-    info!("connecting to {url}");
-}
-
-/// The robber the server gives this player is his.
-fn mine(trigger: On<Add, Controlled>, robbers: Query<(), With<Player>>, mut commands: Commands) {
-    if robbers.contains(trigger.entity) {
-        commands.entity(trigger.entity).insert((
-            Me,
-            InputMarker::<Input>::default(),
-            ActionState::<Input>::default(),
-        ));
-    }
-}
-
-/// Presses between ticks, sent with the next one.
-#[derive(Resource, Default)]
-struct Pending(Input);
-
-fn pend(me: Single<&mut Controls, With<Me>>, mut pending: ResMut<Pending>) {
-    let mut c = me.into_inner();
-    let p = &mut pending.0;
-    p.roll |= std::mem::take(&mut c.roll);
-    p.act |= std::mem::take(&mut c.act);
-    p.fire |= std::mem::take(&mut c.fire);
-    p.reload |= std::mem::take(&mut c.reload);
-    p.slot = p.slot.or(c.slot.take().map(|s| s as u8));
-}
-
-fn buffer(
-    me: Single<(&Controls, &mut ActionState<Input>), With<Me>>,
-    mut pending: ResMut<Pending>,
-) {
-    let (c, mut state) = me.into_inner();
-    state.0 = Input {
-        walk: c.walk,
-        aim: c.aim,
-        sprint: c.sprint,
-        crouch: c.crouch,
-        torch: c.torch,
-        pointer: c.pointer,
-        ..std::mem::take(&mut pending.0)
-    };
-}
-
-/// The server's bank: built here from its seed, and its windows broken as
-/// the server's are.
-fn arrive(
-    states: Query<&BankState, Changed<BankState>>,
+/// Everybody gone, the next to come finds a new bank.
+fn reopen(
+    robbers: Query<(), With<Player>>,
+    mut visited: ResMut<Visited>,
     mut new_map: ResMut<crate::NewMap>,
-    bank: Option<ResMut<Bank>>,
-    terrain: Option<ResMut<Terrain>>,
-    mut commands: Commands,
 ) {
-    let Some(state) = states.iter().next() else {
-        return;
-    };
-    let (Some(mut bank), Some(mut terrain)) = (bank, terrain) else {
-        new_map.0 = Some(state.seed);
-        return;
-    };
-    let map = &mut bank.0;
-    let fresh: Vec<_> = state
-        .smashed
-        .iter()
-        .filter(|&&(x, y)| map.at(x, y).wall == Wall::Glass)
-        .collect();
-    if fresh.is_empty() {
-        return;
-    }
-    for &&(x, y) in &fresh {
-        map.smash(x, y);
-    }
-    crate::smash::rebuild(map, &mut terrain, &mut commands);
-}
-
-/// The server's noises and shots, as if made here.
-fn hear(
-    mut heard: Query<&mut MessageReceiver<Noise>>,
-    mut seen: Query<&mut MessageReceiver<Shot>>,
-    mut noises: MessageWriter<Noise>,
-    mut shots: MessageWriter<Shot>,
-) {
-    for mut n in &mut heard {
-        noises.write_batch(n.receive());
-    }
-    for mut s in &mut seen {
-        shots.write_batch(s.receive());
+    if visited.0 && robbers.is_empty() {
+        visited.0 = false;
+        new_map.0 = Some(crate::clock_seed());
+        info!("everybody left: a new bank");
     }
 }

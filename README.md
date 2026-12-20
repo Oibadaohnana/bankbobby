@@ -176,8 +176,14 @@ a build that starts but shows no window is missing a Vulkan driver.
 player gets a robber at the bank's door; the server runs the guards, and
 your own steps are shown at once and corrected if the server disagrees.
 `bankbobbery --server` runs a bank to join (`BB_SEED` picks it, `HOST` and
-`PORT` where it listens, 127.0.0.1:8791 by default). Coins and the
-inventory screen's drags are not shared yet, and F5 does nothing online.
+`PORT` where it listens, 127.0.0.1:8791 by default), and a build without
+the default `client` feature (`nix build .#bankbobbery-server`) is only
+that server, with nothing to draw or play sounds with. The server's game is
+the only one: everything you do, the inventory screen's drags included, is
+asked of it and shown as it answers. Lose the connection and the game tries
+again every few seconds; a game of another version than the server's is
+told to update. F5 does nothing online, and once everybody has left, the
+next to come finds a new bank.
 
 Inside the game: **Tab** opens the inventory, **1-4** are the quick slots,
 **E** knocks out a guard you are right behind, **Z** tints the floors by zone,

@@ -1,3 +1,4 @@
+use crate::WorldPart;
 use crate::doors::DoorGrid;
 use crate::map::Map;
 use crate::movement::TILE;
@@ -30,11 +31,6 @@ impl Plugin for RenderPlugin {
                 upload_doors.run_if(resource_exists_and_changed::<DoorGrid>),
             );
     }
-}
-
-/// Whether this app draws at all: not on a headless server.
-pub fn drawn(app: &App) -> bool {
-    app.is_plugin_added::<bevy::render::RenderPlugin>()
 }
 
 #[derive(ShaderType, Clone, Debug)]
@@ -87,9 +83,6 @@ impl Material2d for WorldMaterial {
         Ok(())
     }
 }
-
-#[derive(Component)]
-pub struct WorldPart;
 
 #[derive(Resource, Default)]
 pub struct WorldMaterials {

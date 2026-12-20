@@ -3,7 +3,7 @@
 //! hands or put it away.
 
 use bevy::math::{IVec2, ivec2};
-use bevy::prelude::Component;
+use bevy::prelude::{Component, Message};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -73,6 +73,41 @@ pub fn size_of(kind: Kind, turned: bool) -> IVec2 {
 impl Item {
     pub fn size(&self) -> IVec2 {
         size_of(self.kind, self.turned)
+    }
+}
+
+/// A change to his things asked for on the Tab screen, and made where the
+/// game is run. Each names the kind it means, so that one which no longer
+/// matches what is there (the server's things moved on) does nothing.
+#[derive(Message, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Op {
+    /// Item `id` to `at`, turned or not.
+    Put {
+        id: usize,
+        kind: Kind,
+        turned: bool,
+        at: At,
+    },
+    /// Quick slot `slot` bound to item `id`, or cleared.
+    Bind {
+        slot: usize,
+        id: Option<(usize, Kind)>,
+    },
+    /// Item `id` into the pockets of the guard knocked out near him.
+    Give { id: usize, kind: Kind },
+    /// That guard's pocket `i` into his things, at `at` if it goes there.
+    Take {
+        i: usize,
+        kind: Kind,
+        at: Option<At>,
+    },
+}
+
+/// `n` of `kind` into a guard's pockets.
+pub fn pocket(pockets: &mut Vec<(Kind, u32)>, kind: Kind, n: u32) {
+    match pockets.iter_mut().find(|p| p.0 == kind) {
+        Some(p) => p.1 += n,
+        None => pockets.push((kind, n)),
     }
 }
 
@@ -231,6 +266,39 @@ impl Inventory {
         false
     }
 
+    /// `op`, with `pockets` those of the guard knocked out near him, if one is.
+    pub fn apply(&mut self, op: &Op, pockets: Option<&mut Vec<(Kind, u32)>>) {
+        let is = |inv: &Self, id: usize, kind| inv.items.get(id).is_some_and(|i| i.kind == kind);
+        match *op {
+            Op::Put {
+                id,
+                kind,
+                turned,
+                at,
+            } if is(self, id, kind) => {
+                self.put(id, turned, at);
+            }
+            Op::Bind { slot, id } if slot < 4 && id.is_none_or(|(id, k)| is(self, id, k)) => {
+                self.quick[slot] = id.map(|(id, _)| id);
+            }
+            Op::Give { id, kind } if is(self, id, kind) => {
+                if let Some(p) = pockets {
+                    let item = self.remove(id);
+                    pocket(p, item.kind, item.count);
+                }
+            }
+            Op::Take { i, kind, at } => {
+                if let Some(p) = pockets
+                    && p.get(i).is_some_and(|p| p.0 == kind)
+                    && self.add(kind, p[i].1, at)
+                {
+                    p.remove(i);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// A quick slot: its item into the hands, or out of them again.
     pub fn quick(&mut self, slot: usize) {
         let Some(id) = self.quick[slot] else {
@@ -279,5 +347,54 @@ mod tests {
         assert_eq!(inv.items[3].count, 5);
         assert!(inv.add(Kind::Lockpicks, 1, Some(At::Grid(ivec2(7, 4)))));
         assert_eq!(inv.items.last().unwrap().at, At::Grid(ivec2(7, 4)));
+    }
+
+    #[test]
+    fn an_op_that_no_longer_fits_his_things_does_nothing() {
+        let mut inv = Inventory::default();
+        let mut pockets = vec![(Kind::Coin, 4)];
+        // Asked for item 1 as a crowbar: it is one, and it moves.
+        let put = |kind| Op::Put {
+            id: 1,
+            kind,
+            turned: false,
+            at: At::Grid(ivec2(4, 4)),
+        };
+        inv.apply(&put(Kind::Crowbar), None);
+        assert_eq!(inv.items[1].at, At::Grid(ivec2(4, 4)));
+        // The server's item 1 is something else by now: nothing happens.
+        let before = inv.clone();
+        inv.apply(&put(Kind::Pistol), None);
+        inv.apply(
+            &Op::Give {
+                id: 4,
+                kind: Kind::Coin,
+            },
+            Some(&mut pockets),
+        );
+        assert_eq!(inv, before);
+        // Into the knocked-out guard's pockets and back out onto the stack.
+        inv.apply(
+            &Op::Give {
+                id: 3,
+                kind: Kind::Coin,
+            },
+            Some(&mut pockets),
+        );
+        assert_eq!(pockets, [(Kind::Coin, 7)]);
+        let take = Op::Take {
+            i: 0,
+            kind: Kind::Coin,
+            at: None,
+        };
+        inv.apply(&take, None);
+        assert_eq!(pockets.len(), 1, "no guard near, nothing taken");
+        inv.apply(&take, Some(&mut pockets));
+        assert!(pockets.is_empty());
+        assert!(
+            inv.items
+                .iter()
+                .any(|i| i.kind == Kind::Coin && i.count == 7)
+        );
     }
 }

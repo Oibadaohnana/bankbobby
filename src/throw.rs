@@ -3,15 +3,17 @@
 //! guards `LOUD` tiles off hear it and go to look, and it lies on the floor
 //! till one of them pockets it, or the robber picks it up again (E).
 
+use crate::WorldPart;
 use crate::guard::Guard;
 use crate::inventory::{Inventory, Kind};
 use crate::movement::{Solids, TILE};
-use crate::paint;
-use crate::player::{Controls, Me, Player, Shown, Swing, Terrain};
-use crate::render::{WorldMaterials, WorldPart, things_material};
+use crate::player::{Controls, Gestures, Player, Terrain};
 use crate::sound::{Clip, Noise};
 use bevy::prelude::*;
-use std::f32::consts::PI;
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "client")]
+mod client;
 
 const THROW: f32 = 8.0;
 const LOUD: f32 = 7.0;
@@ -23,27 +25,19 @@ const QUICKEST: f32 = 0.2;
 const PICK: f32 = 0.7 * TILE;
 const REACH: f32 = 0.8 * TILE;
 
-#[derive(Component)]
-struct Flying {
+/// A coin thrown: from where, to where, how many seconds it flies, and
+/// whether it has come down.
+#[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Coin {
     from: Vec2,
     to: Vec2,
-    age: f32,
     time: f32,
+    landed: bool,
 }
 
-/// A coin on the floor.
-#[derive(Component)]
-struct Dropped;
-
-#[derive(Resource)]
-struct CoinMesh(Handle<Mesh>);
-
-/// With coins in hand: the ring of how far they go, and where one would land.
-#[derive(Component)]
-enum Aim {
-    Reach,
-    Spot,
-}
+/// How long a coin has been in the air, where the game is run.
+#[derive(Component, Default)]
+struct Flight(f32);
 
 pub struct ThrowPlugin;
 
@@ -55,67 +49,8 @@ impl Plugin for ThrowPlugin {
                 .chain()
                 .run_if(resource_exists::<Terrain>.and_then(crate::net::offline)),
         );
-        if crate::render::drawn(app) {
-            app.add_systems(Startup, spawn).add_systems(
-                Update,
-                (aim, dress.after(throw), offer.after(crate::guard::offer))
-                    .run_if(resource_exists::<Terrain>),
-            );
-        }
-    }
-}
-
-/// The aim's marks, over everything and in any light (not the world's material).
-fn spawn(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<ColorMaterial>>,
-) {
-    commands.insert_resource(CoinMesh(meshes.add(paint::coin())));
-    let flat = MeshMaterial2d(materials.add(ColorMaterial::default()));
-    for (aim, mesh) in [
-        (Aim::Reach, paint::ring(THROW * TILE)),
-        (Aim::Spot, paint::target()),
-    ] {
-        commands.spawn((
-            aim,
-            Mesh2d(meshes.add(mesh)),
-            flat.clone(),
-            Transform::from_xyz(0.0, 0.0, 26.0),
-            Visibility::Hidden,
-        ));
-    }
-}
-
-/// Coins in hand, the ring round him and the spot under the pointer.
-fn aim(
-    me: Single<(&Inventory, &Player, &Controls, &Shown), With<Me>>,
-    open: Res<crate::inventory_ui::Open>,
-    terrain: Res<Terrain>,
-    mut marks: Query<(&Aim, &mut Transform, &mut Visibility)>,
-) {
-    let (inventory, player, controls, shown) = *me;
-    let on = !open.0 && inventory.holds(Kind::Coin);
-    let b = &player.body;
-    let spot = controls.pointer.map(|p| {
-        landing(
-            b.pos + Vec2::from_angle(b.heading) * 16.0,
-            p,
-            &terrain.solids,
-        )
-    });
-    for (aim, mut t, mut vis) in &mut marks {
-        let at = match aim {
-            Aim::Reach => Some(shown.pos),
-            Aim::Spot => spot,
-        };
-        *vis = match at {
-            Some(_) if on => Visibility::Inherited,
-            _ => Visibility::Hidden,
-        };
-        if let Some(at) = at {
-            t.translation = at.extend(26.0);
-        }
+        #[cfg(feature = "client")]
+        client::add(app);
     }
 }
 
@@ -139,10 +74,10 @@ fn landing(from: Vec2, to: Vec2, solids: &Solids) -> Vec2 {
 /// none, as far as it goes the way he faces).
 fn throw(
     terrain: Res<Terrain>,
-    mut robbers: Query<(&Player, &Controls, &mut Inventory, &mut Swing)>,
+    mut robbers: Query<(&Player, &Controls, &mut Inventory, &mut Gestures)>,
     mut commands: Commands,
 ) {
-    for (player, controls, mut inventory, mut strike) in &mut robbers {
+    for (player, controls, mut inventory, mut gestures) in &mut robbers {
         let Some(held) = inventory.held() else {
             continue;
         };
@@ -154,71 +89,45 @@ fn throw(
         let aim = controls.pointer.unwrap_or(b.pos + ahead * THROW * TILE);
         let from = b.pos + ahead * 16.0;
         let to = landing(from, aim, &terrain.solids);
-        strike.0 = Some(0.0);
+        gestures.swing();
         commands.spawn((
             WorldPart,
-            Flying {
+            Coin {
                 from,
                 to,
-                age: 0.0,
                 time: (from.distance(to) / (SPEED * TILE)).max(QUICKEST),
+                landed: false,
             },
-            Transform::from_translation(from.extend(25.0)),
+            Flight::default(),
         ));
         inventory.use_one(held);
     }
 }
 
-/// A coin thrown is drawn.
-fn dress(
-    coin: Res<CoinMesh>,
-    world_materials: Res<WorldMaterials>,
-    coins: Query<Entity, Added<Flying>>,
-    mut commands: Commands,
-) {
-    for e in &coins {
-        commands.entity(e).insert((
-            Mesh2d(coin.0.clone()),
-            MeshMaterial2d(things_material(&world_materials)),
-            Visibility::default(),
-        ));
-    }
-}
-
-/// Up and down again as it goes; landed, it plings.
+/// Landed, it plings.
 fn fly(
     time: Res<Time>,
-    mut coins: Query<(Entity, &mut Flying, &mut Transform)>,
+    mut coins: Query<(&mut Coin, &mut Flight)>,
     mut noises: MessageWriter<Noise>,
-    mut commands: Commands,
 ) {
-    for (e, mut f, mut t) in &mut coins {
-        f.age += time.delta_secs();
-        let share = (f.age / f.time).min(1.0);
-        t.translation = f.from.lerp(f.to, share).extend(25.0);
-        t.scale = Vec3::splat(1.0 + 0.8 * (PI * share).sin());
-        if share >= 1.0 {
-            t.translation.z = 3.0;
-            commands.entity(e).remove::<Flying>().insert(Dropped);
+    for (mut coin, mut flight) in &mut coins {
+        flight.0 += time.delta_secs();
+        if !coin.landed && flight.0 >= coin.time {
+            coin.landed = true;
             noises.write(Noise {
                 clip: Some(Clip::Coin),
-                at: f.to,
+                at: coin.to,
                 loud: LOUD,
             });
         }
     }
 }
 
-fn pick_up(
-    coins: Query<(Entity, &Transform), With<Dropped>>,
-    mut guards: Query<&mut Guard>,
-    mut commands: Commands,
-) {
-    for (e, t) in &coins {
-        let at = t.translation.truncate();
+fn pick_up(coins: Query<(Entity, &Coin)>, mut guards: Query<&mut Guard>, mut commands: Commands) {
+    for (e, coin) in coins.iter().filter(|(_, c)| c.landed) {
         if let Some(mut g) = guards
             .iter_mut()
-            .find(|g| g.awake() && g.body.pos.distance(at) < PICK)
+            .find(|g| g.awake() && g.body.pos.distance(coin.to) < PICK)
         {
             g.pocket(Kind::Coin, 1);
             commands.entity(e).despawn();
@@ -227,42 +136,31 @@ fn pick_up(
 }
 
 /// The coin on the floor within his reach.
-fn near(pos: Vec2, coins: &Query<(Entity, &Transform), With<Dropped>>) -> Option<(Entity, Vec2)> {
+fn near<'a>(
+    pos: Vec2,
+    mut coins: impl Iterator<Item = (Entity, &'a Coin)>,
+) -> Option<(Entity, Vec2)> {
     coins
-        .iter()
-        .map(|(e, t)| (e, t.translation.truncate()))
-        .find(|(_, at)| at.distance(pos) < REACH)
+        .find(|(_, c)| c.landed && c.to.distance(pos) < REACH)
+        .map(|(e, c)| (e, c.to))
 }
 
 /// E, with a coin within his reach, picks it up.
 fn collect(
     mut robbers: Query<(&Player, &mut Controls, &mut Inventory)>,
-    coins: Query<(Entity, &Transform), With<Dropped>>,
+    coins: Query<(Entity, &Coin)>,
     mut commands: Commands,
 ) {
     for (player, mut controls, mut inventory) in &mut robbers {
         if !controls.act {
             continue;
         }
-        if let Some((e, _)) = near(player.body.pos, &coins) {
+        if let Some((e, _)) = near(player.body.pos, coins.iter()) {
             controls.act = false;
             if inventory.add(Kind::Coin, 1, None) {
                 commands.entity(e).despawn();
             }
         }
-    }
-}
-
-/// The prompt over a coin he could pick up, if nothing else wants E.
-fn offer(
-    me: Single<&Player, With<Me>>,
-    coins: Query<(Entity, &Transform), With<Dropped>>,
-    mut prompt: ResMut<crate::prompt::Prompt>,
-) {
-    if prompt.0.is_none()
-        && let Some((_, at)) = near(me.body.pos, &coins)
-    {
-        prompt.0 = Some((at + vec2(0.0, 28.0), "Pick up"));
     }
 }
 

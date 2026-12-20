@@ -246,6 +246,16 @@ impl Body {
         self.steer = steer;
     }
 
+    /// Too far from `other` to be the same body stepped elsewhere: a
+    /// prediction gone wrong, not floats rounded otherwise.
+    pub fn strays(&self, other: &Body) -> bool {
+        self.pos.distance(other.pos) > 0.5
+            || self.roll.is_some() != other.roll.is_some()
+            || (self.roll_cool - other.roll_cool).abs() > 0.05
+            || (self.speed - other.speed).abs() > 2.0
+            || self.is_crouching() != other.is_crouching()
+    }
+
     pub fn is_sprinting(&self) -> bool {
         self.steer.sprint && !self.steer.crouch && self.steer.walk.is_some() && self.roll.is_none()
     }

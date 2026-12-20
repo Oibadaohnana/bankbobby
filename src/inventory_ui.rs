@@ -5,10 +5,10 @@
 //! logical pixels from the window's middle, `y` up; the words are UI text.
 
 use crate::dev::Script;
-use crate::guard::Guard;
-use crate::inventory::{At, GRID, Inventory, Item, Kind, size_of};
+use crate::guard::{Guard, knocked_near};
+use crate::inventory::{At, GRID, Inventory, Item, Kind, Op, size_of};
 use crate::paint::{self, Frame, Hex, Painter, hex};
-use crate::player::{Controls, Me, Player};
+use crate::player::{Controls, Me, Ops, Player};
 use bevy::input::InputSystems;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -16,8 +16,6 @@ use bevy::window::PrimaryWindow;
 const CELL: f32 = 46.0;
 const HEAD: f32 = 24.0;
 const SLOT: f32 = 60.0;
-/// A guard knocked out this close shows his pockets.
-const NEAR: f32 = 1.6 * crate::movement::TILE;
 
 #[derive(Component)]
 struct Screen;
@@ -108,18 +106,6 @@ fn near_rects(lay: &Layout, pockets: &[(Kind, u32)]) -> Vec<Rect> {
         .collect()
 }
 
-/// The guard knocked out close enough to go through his pockets.
-fn near_guard<'a>(
-    player: &Player,
-    guards: impl Iterator<Item = (Entity, &'a Guard)>,
-) -> Option<Entity> {
-    let pos = player.body.pos;
-    guards
-        .filter(|(_, g)| !g.awake() && g.body.pos.distance(pos) < NEAR)
-        .map(|(e, _)| e)
-        .next()
-}
-
 enum Drop {
     At(At),
     Quick(usize),
@@ -188,18 +174,20 @@ fn spawn(
     ));
 }
 
+/// Tab opens and shuts the screen, 1–4 are the quick slots; on the screen,
+/// what is dragged and clicked becomes `Op`s for the game to make.
 #[allow(clippy::too_many_arguments)]
 pub fn input(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     script: Res<Script>,
     window: Query<&Window, With<PrimaryWindow>>,
-    me: Single<(&Player, &mut Inventory, &mut Controls), With<Me>>,
-    mut guards: Query<(Entity, &mut Guard)>,
+    me: Single<(&Player, &Inventory, &mut Controls, &mut Ops), With<Me>>,
+    guards: Query<(Entity, &Guard)>,
     mut drag: ResMut<Drag>,
     mut open: ResMut<Open>,
 ) {
-    let (player, mut inv, mut controls) = me.into_inner();
+    let (player, inv, mut controls, mut ops) = me.into_inner();
     if keys.just_pressed(KeyCode::Tab) || script.pressed("Inventory") {
         open.0 = !open.0;
     }
@@ -228,24 +216,29 @@ pub fn input(
         return;
     };
     let lay = layout(vec2(window.width(), window.height()));
-    let near = near_guard(player, guards.iter());
-    let mut pockets = near.and_then(|e| guards.get_mut(e).ok()).map(|(_, g)| g);
-    let in_pockets = |pockets: &Option<Mut<Guard>>| {
-        let pockets = pockets.as_ref().map_or(&[][..], |g| &g.pockets[..]);
-        near_rects(&lay, pockets).iter().position(|r| r.contains(p))
+    let pockets: Option<&[(Kind, u32)]> = knocked_near(player.body.pos, guards.iter())
+        .and_then(|e| guards.get(e).ok())
+        .map(|(_, g)| &g.pockets[..]);
+    let in_pockets = near_rects(&lay, pockets.unwrap_or_default())
+        .iter()
+        .position(|r| r.contains(p));
+    let take = |i: usize, at| {
+        pockets
+            .and_then(|ps| ps.get(i))
+            .map(|&(kind, _)| Op::Take { i, kind, at })
+    };
+    let give = |id: usize| Op::Give {
+        id,
+        kind: inv.items[id].kind,
     };
     let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
     let mine = (0..inv.items.len()).find(|&i| rect_of(&lay, &inv.items[i]).contains(p));
     // Ctrl and a click: across at once, his into the pockets, theirs into his.
     if ctrl && mouse.just_pressed(MouseButton::Left) {
-        if let (Some(id), Some(g)) = (mine, pockets.as_mut()) {
-            let item = inv.remove(id);
-            g.pocket(item.kind, item.count);
-        } else if let Some(i) = in_pockets(&pockets)
-            && let Some(g) = pockets.as_mut()
-            && inv.add(g.pockets[i].0, g.pockets[i].1, None)
-        {
-            g.pockets.remove(i);
+        if let (Some(id), Some(_)) = (mine, pockets) {
+            ops.0.push(give(id));
+        } else if let Some(op) = in_pockets.and_then(|i| take(i, None)) {
+            ops.0.push(op);
         }
     } else if mouse.just_pressed(MouseButton::Left) {
         if let Some(id) = mine {
@@ -256,9 +249,8 @@ pub fn input(
                 turned: inv.items[id].turned,
                 grab: p - vec2(r.min.x, r.max.y),
             };
-        } else if let Some(i) = in_pockets(&pockets) {
-            let pocket = pockets.as_ref().map_or(&[][..], |g| &g.pockets[..]);
-            let r = near_rects(&lay, pocket)[i];
+        } else if let Some(i) = in_pockets {
+            let r = near_rects(&lay, pockets.unwrap_or_default())[i];
             *drag = Drag {
                 id: Some(i),
                 near: true,
@@ -269,15 +261,13 @@ pub fn input(
     }
     // A right click takes a thing from his pockets.
     if mouse.just_pressed(MouseButton::Right)
-        && let Some(i) = in_pockets(&pockets)
-        && let Some(g) = pockets.as_mut()
-        && inv.add(g.pockets[i].0, g.pockets[i].1, None)
+        && let Some(op) = in_pockets.and_then(|i| take(i, None))
     {
-        g.pockets.remove(i);
+        ops.0.push(op);
     }
     if let Some(id) = drag.id {
-        let kind = match (&pockets, drag.near) {
-            (Some(g), true) => g.pockets.get(id).map(|p| p.0),
+        let kind = match (pockets, drag.near) {
+            (Some(ps), true) => ps.get(id).map(|p| p.0),
             (_, true) => None,
             _ => Some(inv.items[id].kind),
         };
@@ -288,35 +278,30 @@ pub fn input(
             drag.grab = size_of(kind, drag.turned).as_vec2() * CELL * vec2(0.5, -0.5);
         }
         if mouse.just_released(MouseButton::Left) {
-            match (
-                drop_at(&lay, &drag, p, pockets.is_some()),
-                drag.near,
-                pockets.as_mut(),
-            ) {
+            let op = match (drop_at(&lay, &drag, p, pockets.is_some()), drag.near) {
                 // Out of his pockets into his own things, and back.
-                (Some(Drop::At(at)), true, Some(g)) if id < g.pockets.len() => {
-                    let (kind, n) = g.pockets[id];
-                    if inv.add(kind, n, Some(at)) {
-                        g.pockets.remove(id);
-                    }
-                }
-                (Some(Drop::Near), false, Some(g)) => {
-                    let item = inv.remove(id);
-                    g.pocket(item.kind, item.count);
-                }
-                (Some(Drop::At(at)), false, _) => {
-                    inv.put(id, drag.turned, at);
-                }
-                (Some(Drop::Quick(i)), false, _) => inv.quick[i] = Some(id),
-                _ => {}
-            }
+                (Some(Drop::At(at)), true) => take(id, Some(at)),
+                (Some(Drop::Near), false) => Some(give(id)),
+                (Some(Drop::At(at)), false) => Some(Op::Put {
+                    id,
+                    kind: inv.items[id].kind,
+                    turned: drag.turned,
+                    at,
+                }),
+                (Some(Drop::Quick(slot)), false) => Some(Op::Bind {
+                    slot,
+                    id: Some((id, inv.items[id].kind)),
+                }),
+                _ => None,
+            };
+            ops.0.extend(op);
             drag.id = None;
         }
     }
     if mouse.just_pressed(MouseButton::Right)
-        && let Some(i) = lay.quick.iter().position(|r| r.contains(p))
+        && let Some(slot) = lay.quick.iter().position(|r| r.contains(p))
     {
-        inv.quick[i] = None;
+        ops.0.push(Op::Bind { slot, id: None });
     }
 }
 
@@ -377,10 +362,11 @@ fn draw(
     let lay = layout(win);
     let p = pointer(window);
     let (player, inv) = *me;
-    let pockets: &[(Kind, u32)] = near_guard(player, guards.iter())
+    let near = knocked_near(player.body.pos, guards.iter());
+    let pockets: &[(Kind, u32)] = near
         .and_then(|e| guards.get(e).ok())
         .map_or(&[], |(_, g)| &g.pockets);
-    let near = near_guard(player, guards.iter()).is_some();
+    let near = near.is_some();
     // What is being dragged: one of his, or from the pockets.
     let dragged = drag.id.and_then(|id| {
         if drag.near {

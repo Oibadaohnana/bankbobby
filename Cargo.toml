@@ -6,23 +6,31 @@ edition = "2024"
 rust-version = "1.95"
 description = "Bank Bobbery — a top-down heist on foot: bims' movement, a generated bank, ray-traced sight"
 
+[features]
+# The game as people play it. Off, the binary is only the headless server
+# (`--server`): no renderer, window system, audio or sounds compiled in.
+# `nix build .#bankbobbery-server` builds it that way; see flake.nix.
+default = ["client"]
+client = [
+    "bevy/2d_bevy_render",
+    "bevy/bevy_audio",
+    "bevy/ui_api",
+    "bevy/ui_bevy_render",
+    "bevy/bevy_winit",
+    "bevy/default_font",
+    "bevy/png",
+    "bevy/vorbis",
+    "bevy/wayland",
+    "bevy/x11",
+]
+
 [dependencies]
 # The same Bevy as bims_bevy (0.19), so the two share a cargo cache.
 bevy = { version = "0.19", default-features = false, features = [
     "default_app",
-    "2d_bevy_render",
-    "bevy_audio",
-    "ui_api",
-    "ui_bevy_render",
-    "bevy_winit",
-    "default_font",
     "multi_threaded",
-    "png",
     "serialize",
     "std",
-    "vorbis",
-    "wayland",
-    "x11",
 ] }
 serde = { version = "1", features = ["derive"] }
 lightyear = { version = "=0.30.1", default-features = false, features = ["std", "client", "server", "replication", "prediction", "interpolation", "input_native", "websocket", "raw_connection"] }

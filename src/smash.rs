@@ -7,15 +7,17 @@ use crate::guard::Walkable;
 use crate::inventory::{Inventory, Kind};
 use crate::map::{Map, Wall, tile_centre, tile_of};
 use crate::movement::{Solids, TILE};
-use crate::player::{Controls, Player, Swing, Terrain};
-use crate::render::WorldMaterials;
+use crate::player::{Controls, Gestures, Player, Terrain};
 use crate::sight::Sight;
 use crate::sound::{Clip, Noise};
 use bevy::prelude::*;
 
-/// The bank as it stands, windows broken and all.
+#[cfg(feature = "client")]
+mod client;
+
+/// The bank as it stands, windows broken and all, and its seed.
 #[derive(Resource)]
-pub struct Bank(pub Map);
+pub struct Bank(pub Map, pub u64);
 
 /// How far off a guard hears a window go, in tiles.
 const LOUD: f32 = 14.0;
@@ -28,14 +30,8 @@ impl Plugin for SmashPlugin {
             Update,
             smash.run_if(resource_exists::<Bank>.and_then(crate::net::offline)),
         );
-        if crate::render::drawn(app) {
-            app.add_systems(
-                Update,
-                redraw
-                    .after(smash)
-                    .run_if(resource_exists_and_changed::<Bank>),
-            );
-        }
+        #[cfg(feature = "client")]
+        client::add(app);
     }
 }
 
@@ -55,17 +51,17 @@ fn window(map: &Map, pos: Vec2, heading: f32) -> Option<(i32, i32)> {
 /// A left click with the crowbar in hand swings it, and breaks the window
 /// in front.
 fn smash(
-    mut robbers: Query<(&Player, &Controls, &Inventory, &mut Swing)>,
+    mut robbers: Query<(&Player, &Controls, &Inventory, &mut Gestures)>,
     mut terrain: ResMut<Terrain>,
     mut bank: ResMut<Bank>,
     mut noises: MessageWriter<Noise>,
     mut commands: Commands,
 ) {
-    for (player, controls, inventory, mut swing) in &mut robbers {
+    for (player, controls, inventory, mut gestures) in &mut robbers {
         if !inventory.holds(Kind::Crowbar) || !controls.fire {
             continue;
         }
-        swing.0 = Some(0.0);
+        gestures.swing();
         let b = &player.body;
         let Some((x, y)) = window(&bank.0, b.pos, b.heading) else {
             continue;
@@ -86,22 +82,6 @@ pub fn rebuild(map: &Map, terrain: &mut Terrain, commands: &mut Commands) {
     terrain.solids = Solids::new(map.bounds(), map.solids());
     commands.insert_resource(Walkable::new(map));
     commands.insert_resource(Sight::new(map));
-}
-
-/// The tiles texture follows the bank.
-fn redraw(
-    bank: Res<Bank>,
-    world_materials: Res<WorldMaterials>,
-    mut images: ResMut<Assets<Image>>,
-) {
-    if let Some(mut image) = images.get_mut(&world_materials.tiles)
-        && let Some(data) = image.data.as_mut()
-    {
-        for (i, t) in bank.0.tiles.iter().enumerate() {
-            data[i * 4 + 1] = t.wall as u8;
-            data[i * 4 + 3] = t.deco;
-        }
-    }
 }
 
 #[cfg(test)]
